@@ -128,12 +128,108 @@ pub struct ProviderSettings {
     pub selected_model: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaleFlareRoute {
+    Classic,
+    Planned,
+}
+
+impl Default for TaleFlareRoute {
+    fn default() -> Self {
+        Self::Classic
+    }
+}
+
+impl TaleFlareRoute {
+    pub fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Planned => "planned",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Planned => "Planned",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaleFlareSettings {
+    #[serde(default = "default_tf_exe_path")]
+    pub exe_path: String,
+    #[serde(default)]
+    pub route: TaleFlareRoute,
+    #[serde(default)]
+    pub writer_model: String,
+    #[serde(default)]
+    pub planner_model: String,
+    #[serde(default)]
+    pub brief_audience: String,
+    #[serde(default)]
+    pub brief_goal: String,
+    #[serde(default)]
+    pub brief_tone: String,
+    #[serde(default)]
+    pub brief_facts: String,
+}
+
+pub fn default_tf_exe_path() -> String {
+    r"C:\storymaker\target\release\tf.exe".to_string()
+}
+
+impl Default for TaleFlareSettings {
+    fn default() -> Self {
+        Self {
+            exe_path: default_tf_exe_path(),
+            route: TaleFlareRoute::Classic,
+            writer_model: String::new(),
+            planner_model: String::new(),
+            brief_audience: String::new(),
+            brief_goal: String::new(),
+            brief_tone: String::new(),
+            brief_facts: String::new(),
+        }
+    }
+}
+
+impl TaleFlareSettings {
+    pub fn exe_exists(&self) -> bool {
+        let p = self.exe_path.trim();
+        !p.is_empty() && std::path::Path::new(p).is_file()
+    }
+
+    pub fn build_brief_markdown(&self) -> Option<String> {
+        let mut sections = Vec::new();
+        let pairs = [
+            ("## Audience", self.brief_audience.trim()),
+            ("## Goal and call to action", self.brief_goal.trim()),
+            ("## Tone", self.brief_tone.trim()),
+            ("## Facts sheet", self.brief_facts.trim()),
+        ];
+        for (heading, body) in pairs {
+            if !body.is_empty() {
+                sections.push(format!("{heading}\n\n{body}"));
+            }
+        }
+        if sections.is_empty() {
+            None
+        } else {
+            Some(sections.join("\n\n") + "\n")
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppSettings {
     pub active_provider: Provider,
     pub providers: HashMap<Provider, ProviderSettings>,
     pub openrouter_catalog: Vec<CatalogModel>,
     pub provider_models: HashMap<Provider, Vec<CatalogModel>>,
+    pub taleflare: TaleFlareSettings,
 }
 
 impl Default for AppSettings {
@@ -153,6 +249,7 @@ impl Default for AppSettings {
             providers,
             openrouter_catalog: CURATED_OPENROUTER_MODELS.iter().map(Into::into).collect(),
             provider_models: HashMap::new(),
+            taleflare: TaleFlareSettings::default(),
         }
     }
 }
@@ -223,6 +320,8 @@ struct DiskSettings {
     providers: HashMap<Provider, DiskProviderSettings>,
     #[serde(default)]
     openrouter_catalog: Vec<CatalogModel>,
+    #[serde(default)]
+    taleflare: TaleFlareSettings,
 }
 
 pub fn settings_dir() -> PathBuf {
@@ -274,6 +373,7 @@ pub fn load_settings() -> AppSettings {
     if !disk.openrouter_catalog.is_empty() {
         settings.openrouter_catalog = disk.openrouter_catalog;
     }
+    settings.taleflare = disk.taleflare;
 
     settings
 }
@@ -309,6 +409,7 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
         active_provider: settings.active_provider,
         providers: disk_providers,
         openrouter_catalog: settings.openrouter_catalog.clone(),
+        taleflare: settings.taleflare.clone(),
     };
 
     let json = serde_json::to_string_pretty(&disk)
@@ -465,5 +566,18 @@ mod tests {
         let (p, cfg) = s.resolved_active().unwrap();
         assert_eq!(p, Provider::Gemini);
         assert_eq!(cfg.api_key, "AIza-fake");
+    }
+
+    #[test]
+    fn taleflare_brief_builder_includes_non_empty_sections() {
+        let mut tf = TaleFlareSettings::default();
+        assert!(tf.build_brief_markdown().is_none());
+
+        tf.brief_audience = "Engineering leaders".into();
+        tf.brief_tone = "Confident and plain; British spelling".into();
+        let brief = tf.build_brief_markdown().unwrap();
+        assert!(brief.contains("## Audience\n\nEngineering leaders"));
+        assert!(brief.contains("## Tone\n\nConfident and plain; British spelling"));
+        assert!(!brief.contains("## Facts sheet"));
     }
 }

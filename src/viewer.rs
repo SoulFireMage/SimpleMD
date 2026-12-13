@@ -6,6 +6,7 @@ use crate::markdown::{
 use crate::math::LATEX_REFERENCE;
 use crate::settings::{SettingsChanged, SettingsModel};
 use crate::settings_window::SettingsWindow;
+use crate::taleflare::{TaleFlareEvent, start_taleflare_oneshot};
 use crate::theme::{Theme, ThemeMode};
 use crate::welcome::WELCOME_MARKDOWN;
 use gpui::{
@@ -73,6 +74,28 @@ enum PendingAction {
     NavigateForward,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DerivedMode {
+    Ste100,
+    SalesArticle,
+}
+
+impl DerivedMode {
+    fn panel_title(self) -> &'static str {
+        match self {
+            Self::Ste100 => "ASD-STE100",
+            Self::SalesArticle => "Sales Article",
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Ste100 => "-STE.md",
+            Self::SalesArticle => "-Sales.md",
+        }
+    }
+}
+
 pub struct MarkdownViewer {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
@@ -107,7 +130,9 @@ pub struct MarkdownViewer {
     _settings_sub: Subscription,
     settings_window: Option<WindowHandle<SettingsWindow>>,
     ste_open: bool,
+    ste_mode: DerivedMode,
     ste_loading: bool,
+    ste_progress: Option<String>,
     ste_cancel: Option<Arc<AtomicBool>>,
     ste_raw: String,
     ste_doc: Document,
@@ -116,6 +141,7 @@ pub struct MarkdownViewer {
     ste_preview_scroll: ScrollHandle,
     ste_view_override: Option<bool>,
     ste_model_label: String,
+    ste_review_reasons: Vec<String>,
     ste_error: Option<String>,
 }
 
@@ -202,7 +228,9 @@ impl MarkdownViewer {
             _settings_sub: settings_sub,
             settings_window: None,
             ste_open: false,
+            ste_mode: DerivedMode::Ste100,
             ste_loading: false,
+            ste_progress: None,
             ste_cancel: None,
             ste_raw: String::new(),
             ste_doc: Document::default(),
@@ -211,6 +239,7 @@ impl MarkdownViewer {
             ste_preview_scroll: ScrollHandle::new(),
             ste_view_override: None,
             ste_model_label: String::new(),
+            ste_review_reasons: Vec::new(),
             ste_error: None,
         };
 
@@ -697,6 +726,12 @@ impl MarkdownViewer {
             && !self.is_dirty
     }
 
+    fn can_create_sales_article(&self, cx: &Context<Self>) -> bool {
+        self.settings.read(cx).settings.taleflare.exe_exists()
+            && self.current_path.is_some()
+            && !self.is_dirty
+    }
+
     fn open_settings_window(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.settings_window
             && handle
@@ -732,6 +767,7 @@ impl MarkdownViewer {
             flag.store(true, Ordering::Relaxed);
         }
         self.ste_loading = false;
+        self.ste_progress = None;
     }
 
     fn start_ste100_conversion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -754,8 +790,11 @@ impl MarkdownViewer {
         self.ste_cancel = Some(cancel_flag.clone());
 
         self.ste_open = true;
+        self.ste_mode = DerivedMode::Ste100;
         self.ste_loading = true;
+        self.ste_progress = Some("Streaming ASD-STE100 rewrite...".to_string());
         self.ste_error = None;
+        self.ste_review_reasons.clear();
         self.ste_view_override = None;
         self.ste_raw.clear();
         self.ste_doc = Document::default();
@@ -778,6 +817,7 @@ impl MarkdownViewer {
                 if cancel_flag.load(Ordering::Relaxed) {
                     let _ = this.update_in(cx, |viewer, _window, cx| {
                         viewer.ste_loading = false;
+                        viewer.ste_progress = None;
                         viewer.ste_cancel = None;
                         viewer.status_message = Some("ASD-STE100 cancelled".to_string());
                         cx.notify();
@@ -802,18 +842,124 @@ impl MarkdownViewer {
                                 .ste_editor
                                 .update(cx, |ed, cx| ed.set_text(&cleaned, cx));
                             viewer.ste_loading = false;
+                            viewer.ste_progress = None;
                             viewer.ste_cancel = None;
                             viewer.status_message = Some("ASD-STE100 version ready".to_string());
                             done = true;
                         }
                         StreamEvent::Cancelled => {
                             viewer.ste_loading = false;
+                            viewer.ste_progress = None;
                             viewer.ste_cancel = None;
                             viewer.status_message = Some("ASD-STE100 cancelled".to_string());
                             done = true;
                         }
                         StreamEvent::Error(err) => {
                             viewer.ste_loading = false;
+                            viewer.ste_progress = None;
+                            viewer.ste_cancel = None;
+                            viewer.ste_error = Some(err);
+                            viewer.status_message = None;
+                            done = true;
+                        }
+                    }
+                    cx.notify();
+                });
+
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    fn start_sales_article_conversion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_create_sales_article(cx) {
+            self.status_message = Some(
+                "Save the document and verify TaleFlare tf.exe path in Settings first".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(input_path) = self.current_path.clone() else {
+            return;
+        };
+        let tf_settings = self.settings.read(cx).settings.taleflare.clone();
+
+        self.cancel_ste_stream();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.ste_cancel = Some(cancel_flag.clone());
+
+        self.ste_open = true;
+        self.ste_mode = DerivedMode::SalesArticle;
+        self.ste_loading = true;
+        self.ste_progress = Some(format!(
+            "Running TaleFlare ({})...",
+            tf_settings.route.as_cli_str()
+        ));
+        self.ste_error = None;
+        self.ste_review_reasons.clear();
+        self.ste_view_override = None;
+        self.ste_raw.clear();
+        self.ste_doc = Document::default();
+        self.ste_editor.update(cx, |ed, cx| ed.set_text("", cx));
+        self.ste_preview_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.ste_model_label = format!("TaleFlare · {}", tf_settings.route.as_cli_str());
+        self.status_message = Some("Generating Sales Article via TaleFlare...".to_string());
+
+        let rx = start_taleflare_oneshot(input_path, tf_settings, cancel_flag.clone());
+
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    let _ = this.update_in(cx, |viewer, _window, cx| {
+                        viewer.ste_loading = false;
+                        viewer.ste_progress = None;
+                        viewer.ste_cancel = None;
+                        viewer.status_message = Some("Sales Article cancelled".to_string());
+                        cx.notify();
+                    });
+                    break;
+                }
+
+                let mut done = false;
+                let _ = this.update_in(cx, |viewer, _window, cx| {
+                    match ev {
+                        TaleFlareEvent::Progress(line) => {
+                            viewer.ste_progress = Some(line);
+                        }
+                        TaleFlareEvent::Done(output) => {
+                            let badge = output.summary_badge();
+                            if !badge.is_empty() {
+                                viewer.ste_model_label = badge;
+                            }
+                            let text = output.text.unwrap_or_default();
+                            viewer.ste_raw = text.clone();
+                            viewer.ste_doc = parse_markdown(&viewer.ste_raw);
+                            viewer
+                                .ste_editor
+                                .update(cx, |ed, cx| ed.set_text(&text, cx));
+                            viewer.ste_review_reasons = output.review_reasons;
+                            viewer.ste_loading = false;
+                            viewer.ste_progress = None;
+                            viewer.ste_cancel = None;
+                            viewer.status_message = Some("Sales Article ready".to_string());
+                            done = true;
+                        }
+                        TaleFlareEvent::Cancelled => {
+                            viewer.ste_loading = false;
+                            viewer.ste_progress = None;
+                            viewer.ste_cancel = None;
+                            viewer.status_message = Some("Sales Article cancelled".to_string());
+                            done = true;
+                        }
+                        TaleFlareEvent::Error(err) => {
+                            viewer.ste_loading = false;
+                            viewer.ste_progress = None;
                             viewer.ste_cancel = None;
                             viewer.ste_error = Some(err);
                             viewer.status_message = None;
@@ -845,7 +991,7 @@ impl MarkdownViewer {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let suggested_name = default_ste_filename(self.current_path.as_deref());
+        let suggested_name = default_derived_filename(self.current_path.as_deref(), self.ste_mode);
         let content_to_save = self.ste_editor.read(cx).text_for_save();
         let receiver = cx.prompt_for_new_path(&directory, Some(&suggested_name));
 
@@ -857,7 +1003,7 @@ impl MarkdownViewer {
                             let name = path
                                 .file_name()
                                 .and_then(|n| n.to_str())
-                                .unwrap_or("STE file")
+                                .unwrap_or("file")
                                 .to_string();
                             viewer.status_message = Some(format!("Saved {name}"));
                             viewer.ste_error = None;
@@ -1001,16 +1147,30 @@ impl MarkdownViewer {
                     .gap(px(5.0))
                     .child(self.toolbar_button(
                         "ste-create-btn",
-                        if self.ste_loading {
+                        if self.ste_loading && self.ste_mode == DerivedMode::Ste100 {
                             "Generating STE-100..."
                         } else {
                             "Create ASD-STE100 Version"
                         },
-                        self.ste_open,
+                        self.ste_open && self.ste_mode == DerivedMode::Ste100,
                         self.can_create_ste100(cx) && !self.ste_loading,
                         theme,
                         cx.listener(|this, _, window, cx| {
                             this.start_ste100_conversion(window, cx);
+                        }),
+                    ))
+                    .child(self.toolbar_button(
+                        "sales-article-btn",
+                        if self.ste_loading && self.ste_mode == DerivedMode::SalesArticle {
+                            "Writing Sales..."
+                        } else {
+                            "Sales Article"
+                        },
+                        self.ste_open && self.ste_mode == DerivedMode::SalesArticle,
+                        self.can_create_sales_article(cx) && !self.ste_loading,
+                        theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.start_sales_article_conversion(window, cx);
                         }),
                     ))
                     .child(self.toolbar_button(
@@ -2237,10 +2397,32 @@ impl MarkdownViewer {
     ) -> impl IntoElement {
         let show_source = self.ste_view_override.unwrap_or(self.show_source);
         let has_content = !self.ste_raw.trim().is_empty();
-        let default_name = default_ste_filename(self.current_path.as_deref());
+        let default_name = default_derived_filename(self.current_path.as_deref(), self.ste_mode);
+        let panel_title = self.ste_mode.panel_title();
+        let copy_label = match self.ste_mode {
+            DerivedMode::Ste100 => "Copied ASD-STE100 Markdown",
+            DerivedMode::SalesArticle => "Copied Sales Article Markdown",
+        };
+        let progress_msg = self.ste_progress.clone().unwrap_or_else(|| match self.ste_mode {
+            DerivedMode::Ste100 => "Rewriting document in ASD-STE100...".to_string(),
+            DerivedMode::SalesArticle => "Running TaleFlare sales rewrite...".to_string(),
+        });
 
         let body: AnyElement = if show_source {
-            self.ste_editor.clone().into_any_element()
+            if self.ste_loading && !has_content {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(theme.code_bg)
+                    .p(px(24.0))
+                    .text_sm()
+                    .text_color(theme.text_muted)
+                    .child(progress_msg)
+                    .into_any_element()
+            } else {
+                self.ste_editor.clone().into_any_element()
+            }
         } else {
             let content_width = self.compute_doc_content_width(window);
             let mut id_counter: usize = 100_000;
@@ -2279,12 +2461,70 @@ impl MarkdownViewer {
                             .pt(px(24.0))
                             .text_sm()
                             .text_color(theme.text_muted)
-                            .child("Rewriting document in ASD-STE100..."),
+                            .child(progress_msg),
                     )
                 })
                 .children(blocks)
                 .child(div().h(px(48.0)).flex_shrink_0())
                 .into_any_element()
+        };
+
+        let review_banner = if !self.ste_review_reasons.is_empty() {
+            let items: Vec<AnyElement> = self
+                .ste_review_reasons
+                .iter()
+                .map(|reason| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.warning_text)
+                        .child(format!("• {reason}"))
+                        .into_any_element()
+                })
+                .collect();
+            Some(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .bg(theme.warning_bg)
+                    .border_b_1()
+                    .border_color(theme.warning_text.opacity(0.4))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.warning_text)
+                                    .child("TaleFlare Claims Guard Review Notes:"),
+                            )
+                            .child(
+                                div()
+                                    .id("dismiss-review-reasons")
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .text_xs()
+                                    .text_color(theme.warning_text)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ste_review_reasons.clear();
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            ),
+                    )
+                    .children(items),
+            )
+        } else {
+            None
         };
 
         div()
@@ -2321,7 +2561,7 @@ impl MarkdownViewer {
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme.heading)
-                                    .child("ASD-STE100"),
+                                    .child(panel_title),
                             )
                             .when(!self.ste_model_label.is_empty(), |el| {
                                 el.child(
@@ -2345,7 +2585,10 @@ impl MarkdownViewer {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.accent)
-                                        .child("Streaming..."),
+                                        .child(match self.ste_mode {
+                                            DerivedMode::Ste100 => "Streaming...",
+                                            DerivedMode::SalesArticle => "Running...",
+                                        }),
                                 )
                             }),
                     )
@@ -2363,8 +2606,7 @@ impl MarkdownViewer {
                                     theme,
                                     cx.listener(|this, _, _, cx| {
                                         this.cancel_ste_stream();
-                                        this.status_message =
-                                            Some("ASD-STE100 cancelled".to_string());
+                                        this.status_message = Some("Cancelled".to_string());
                                         cx.notify();
                                     }),
                                 ))
@@ -2386,9 +2628,9 @@ impl MarkdownViewer {
                                 false,
                                 has_content,
                                 theme,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, _, cx| {
                                     let text = this.ste_raw.clone();
-                                    this.copy_text(text, "Copied ASD-STE100 Markdown", cx);
+                                    this.copy_text(text, copy_label, cx);
                                 }),
                             ))
                             .child(self.toolbar_button(
@@ -2415,7 +2657,9 @@ impl MarkdownViewer {
                             )),
                     ),
             )
-            // Error banner inside STE pane
+            // Claims guard review banner (TaleFlare)
+            .when_some(review_banner, |el, b| el.child(b))
+            // Error banner inside right pane
             .when_some(self.ste_error.clone(), |el, err| {
                 el.child(
                     div()
@@ -3232,13 +3476,13 @@ impl Render for MarkdownViewer {
     }
 }
 
-fn default_ste_filename(original_path: Option<&Path>) -> String {
+fn default_derived_filename(original_path: Option<&Path>, mode: DerivedMode) -> String {
     let stem = original_path
         .and_then(|p| p.file_stem())
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("document");
-    format!("{stem}-STE.md")
+    format!("{stem}{}", mode.suffix())
 }
 
 fn compute_column_widths(
@@ -3348,15 +3592,21 @@ mod tests {
     }
 
     #[test]
-    fn builds_default_ste_filename_from_original_path() {
+    fn builds_default_derived_filenames_from_original_path() {
         assert_eq!(
-            default_ste_filename(Some(Path::new(r"C:\docs\manual.md"))),
+            default_derived_filename(Some(Path::new(r"C:\docs\manual.md")), DerivedMode::Ste100),
             "manual-STE.md"
         );
         assert_eq!(
-            default_ste_filename(Some(Path::new("guide.v2.markdown"))),
-            "guide.v2-STE.md"
+            default_derived_filename(
+                Some(Path::new("guide.v2.markdown")),
+                DerivedMode::SalesArticle
+            ),
+            "guide.v2-Sales.md"
         );
-        assert_eq!(default_ste_filename(None), "document-STE.md");
+        assert_eq!(
+            default_derived_filename(None, DerivedMode::SalesArticle),
+            "document-Sales.md"
+        );
     }
 }

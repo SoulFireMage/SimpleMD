@@ -6,6 +6,7 @@ mod markdown;
 mod math;
 mod settings;
 mod settings_window;
+mod taleflare;
 mod text_field;
 mod theme;
 mod viewer;
@@ -37,7 +38,7 @@ fn main() {
 
         let settings = cx.new(|_| SettingsModel::load());
 
-        let bounds = Bounds::centered(None, size(px(1160.0), px(780.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
