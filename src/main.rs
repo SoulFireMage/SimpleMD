@@ -4,6 +4,7 @@ mod editor;
 mod llm;
 mod markdown;
 mod math;
+mod search;
 mod settings;
 mod settings_window;
 mod taleflare;

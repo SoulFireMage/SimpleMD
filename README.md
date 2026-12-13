@@ -5,7 +5,7 @@ A fast, lightweight, GPU-accelerated Markdown viewer & editor built in Rust usin
 ## Features
 
 - **CommonMark + GFM + LaTeX Math**: Headings, paragraphs, **bold**, *italic*, ~~strikethrough~~, `inline code`, fenced code blocks (with one-click Copy), inline `$...$` and display `$$...$$` LaTeX math rendering, nested blockquotes, ordered/unordered lists, task lists (`[x]` / `[ ]`), tables with column alignment, horizontal rules, and local images.
-- **Source Mode Editing**: Full multi-line GPU-accelerated editor (`Ctrl+U`) with line numbers, soft wrapping, subtle Markdown syntax highlighting, Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), smart Enter auto-indent, Tab/Shift+Tab indentation, and mouse/keyboard selection.
+- **Source Mode Editing & Live Split**: Full multi-line GPU-accelerated editor (`Ctrl+U`) and optional side-by-side Live Split Edit/Preview (`Ctrl+Shift+U`) with line numbers, soft wrapping, Markdown syntax highlighting, Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), smart Enter auto-indent, Tab/Shift+Tab indentation, right-click context menus (Cut/Copy/Paste/Select Word/Line/All in Edit; Copy Block/Markdown in Preview), and **Find / Find & Replace** (`Ctrl+F` / `Ctrl+H`) with Case Sensitivity, Whole Word, and Regex (`$1`, `$2` capture groups).
 - **Formatting Toolbar + Table Builder + LaTeX Reference**:
   - **Common**: H1–H3, Bold, Italic, Strikethrough, Inline Code, Link, Bullet List, Numbered List, Blockquote.
   - **Auxiliary**: Task List, Fenced Code Block, interactive **Table Builder** (presets + custom columns/rows/alignment), interactive **LaTeX Quick Reference** drawer (click any structure or Greek/math symbol to insert), Image, Callout Note, and Horizontal Rule.
@@ -36,7 +36,9 @@ cargo run --release -- README.md
 | `Ctrl+S` | Save current file |
 | `Ctrl+Shift+S` | Save As |
 | `Ctrl+R` / `F5` | Reload current file |
-| `Ctrl+U` | Toggle Preview / Source Editor |
+| `Ctrl+U` / `Ctrl+Shift+U` | Toggle Preview / Edit / Live Split |
+| `Ctrl+F` / `Ctrl+H` | Find / Find & Replace (with Regex, Case, Whole Word) |
+| `F3` / `Shift+F3` | Next / Previous search match |
 | `Ctrl+B` / `Ctrl+Shift+B` | Bold (in Editor) / Toggle Outline sidebar |
 | `Ctrl+I` / `Ctrl+E` / `Ctrl+K` | Italic / Inline Code / Link (in Editor) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo (in Editor) |

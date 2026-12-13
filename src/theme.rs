@@ -40,6 +40,8 @@ pub struct Theme {
     pub dirty_dot: Hsla,
     pub warning_bg: Hsla,
     pub warning_text: Hsla,
+    pub search_match_bg: Hsla,
+    pub search_active_bg: Hsla,
 }
 
 impl Theme {
@@ -77,6 +79,8 @@ impl Theme {
             dirty_dot: rgb(0xe5c07b).into(),
             warning_bg: rgb(0x352c1d).into(),
             warning_text: rgb(0xf0c674).into(),
+            search_match_bg: rgba(0xe5c07b44).into(),
+            search_active_bg: rgba(0xf0a04088).into(),
         }
     }
 
@@ -114,6 +118,8 @@ impl Theme {
             dirty_dot: rgb(0xd97706).into(),
             warning_bg: rgb(0xfef3c7).into(),
             warning_text: rgb(0x92400e).into(),
+            search_match_bg: rgba(0xf59e0b44).into(),
+            search_active_bg: rgba(0xf9731688).into(),
         }
     }
 

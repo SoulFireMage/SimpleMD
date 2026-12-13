@@ -143,6 +143,7 @@ pub enum FormatAction {
 #[derive(Clone, Debug)]
 pub enum EditorEvent {
     Changed,
+    ContextMenu { position: Point<Pixels> },
 }
 
 #[derive(Clone, Debug)]
@@ -203,6 +204,8 @@ pub struct SourceEditor {
     layout_cache: Option<Rc<LayoutCache>>,
     last_canvas_bounds: Option<Bounds<Pixels>>,
     pending_scroll_to_cursor: bool,
+    search_matches: Vec<Range<usize>>,
+    active_search_match: Option<usize>,
 }
 
 impl EventEmitter<EditorEvent> for SourceEditor {}
@@ -235,7 +238,126 @@ impl SourceEditor {
             layout_cache: None,
             last_canvas_bounds: None,
             pending_scroll_to_cursor: false,
+            search_matches: Vec::new(),
+            active_search_match: None,
         }
+    }
+
+    pub fn set_search_highlights(
+        &mut self,
+        matches: Vec<Range<usize>>,
+        active: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_matches = matches;
+        self.active_search_match = active;
+        cx.notify();
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.selected_range.is_empty()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        if self.selected_range.is_empty() {
+            None
+        } else {
+            let start = clamp_char_boundary(&self.content, self.selected_range.start);
+            let end = clamp_char_boundary(&self.content, self.selected_range.end).max(start);
+            Some(self.content[start..end].to_string())
+        }
+    }
+
+    pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end).max(start);
+        self.selected_range = start..end;
+        self.selection_reversed = false;
+        self.preferred_x = None;
+        self.pending_scroll_to_cursor = true;
+        cx.notify();
+    }
+
+    pub fn replace_range_with_undo(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = normalize_newlines(replacement);
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end).max(start);
+        let new_end = start + normalized.len();
+        self.apply_edit(start..end, &normalized, start..new_end, EditKind::Other, cx);
+    }
+
+    pub fn replace_all_with_undo(&mut self, new_content: String, cx: &mut Context<Self>) {
+        let normalized = normalize_newlines(&new_content);
+        if normalized == self.content {
+            return;
+        }
+        self.push_undo_snapshot(EditKind::Other);
+        self.content = normalized;
+        let cur = clamp_char_boundary(&self.content, self.cursor_offset());
+        self.selected_range = cur..cur;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.preferred_x = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.pending_scroll_to_cursor = true;
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn copy_selection(&self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    pub fn cut_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            let start = self.selected_range.start;
+            self.apply_edit(self.selected_range.clone(), "", start..start, EditKind::Other, cx);
+        }
+    }
+
+    pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let normalized = normalize_newlines(&text);
+            let start = self.selected_range.start;
+            let end_pos = start + normalized.len();
+            self.apply_edit(
+                self.selected_range.clone(),
+                &normalized,
+                end_pos..end_pos,
+                EditKind::Other,
+                cx,
+            );
+        }
+    }
+
+    pub fn select_all_content(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        self.preferred_x = None;
+        cx.notify();
+    }
+
+    pub fn select_word_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let range = word_range_at(&self.content, self.cursor_offset());
+        self.select_range(range, cx);
+    }
+
+    pub fn select_line_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let offset = self.cursor_offset();
+        let start = line_start_offset(&self.content, offset);
+        let mut end = line_end_offset(&self.content, offset);
+        if end < self.content.len() && self.content.as_bytes()[end] == b'\n' {
+            end += 1;
+        }
+        self.select_range(start..end, cx);
     }
 
     pub fn set_appearance(&mut self, theme: Theme, theme_key: u32, zoom: f32) {
@@ -787,6 +909,25 @@ impl SourceEditor {
         }
     }
 
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        let offset = self.index_for_mouse_position(event.position);
+        let inside_selection = !self.selected_range.is_empty()
+            && offset >= self.selected_range.start
+            && offset <= self.selected_range.end;
+        if !inside_selection {
+            self.move_to(offset, false, cx);
+        }
+        cx.emit(EditorEvent::ContextMenu {
+            position: event.position,
+        });
+    }
+
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
     }
@@ -1252,76 +1393,36 @@ impl Element for EditorCanvasElement {
         });
 
         let mut selection_quads = Vec::new();
+        let text_right = (bounds.right() - px(16.0)).max(text_left + px(40.0));
+        // Search match highlights (painted under selection)
+        for (idx, m) in ed.search_matches.iter().enumerate() {
+            let color = if ed.active_search_match == Some(idx) {
+                theme.search_active_bg
+            } else {
+                theme.search_match_bg
+            };
+            push_range_quads(
+                cache,
+                m.clone(),
+                text_left,
+                text_right,
+                text_top,
+                line_height,
+                color,
+                &mut selection_quads,
+            );
+        }
         if !sel.is_empty() {
-            let text_right = (bounds.right() - px(16.0)).max(text_left + px(40.0));
-            for line in &cache.lines {
-                // Skip lines completely outside selection
-                if line.byte_range.end < sel.start {
-                    continue;
-                }
-                if line.byte_range.start > sel.end {
-                    break;
-                }
-
-                let local_start = sel.start.saturating_sub(line.byte_range.start);
-                let line_len = line.byte_range.end - line.byte_range.start;
-                let local_end = sel.end.saturating_sub(line.byte_range.start).min(line_len);
-                let includes_newline = sel.end > line.byte_range.end;
-
-                let p_start = line
-                    .wrapped
-                    .position_for_index(local_start, line_height)
-                    .unwrap_or(point(px(0.0), px(0.0)));
-                let p_end = line
-                    .wrapped
-                    .position_for_index(local_end, line_height)
-                    .unwrap_or(point(px(0.0), px(0.0)));
-
-                let start_row = (f32::from(p_start.y) / f32::from(line_height)).round() as usize;
-                let end_row = (f32::from(p_end.y) / f32::from(line_height)).round() as usize;
-
-                if start_row == end_row {
-                    let x0 = text_left + p_start.x;
-                    let mut x1 = text_left + p_end.x;
-                    if includes_newline {
-                        x1 = (x1 + px(8.0)).min(text_right);
-                    }
-                    if x1 > x0 {
-                        selection_quads.push(fill(
-                            Bounds::from_corners(
-                                point(x0, text_top + line.y_top + p_start.y),
-                                point(x1, text_top + line.y_top + p_start.y + line_height),
-                            ),
-                            theme.selection_bg,
-                        ));
-                    }
-                } else {
-                    for row in start_row..=end_row {
-                        let row_y = text_top + line.y_top + line_height * (row as f32);
-                        let x0 = if row == start_row {
-                            text_left + p_start.x
-                        } else {
-                            text_left
-                        };
-                        let x1 = if row == end_row {
-                            let base = text_left + p_end.x;
-                            if includes_newline {
-                                (base + px(8.0)).min(text_right)
-                            } else {
-                                base
-                            }
-                        } else {
-                            text_right
-                        };
-                        if x1 > x0 {
-                            selection_quads.push(fill(
-                                Bounds::from_corners(point(x0, row_y), point(x1, row_y + line_height)),
-                                theme.selection_bg,
-                            ));
-                        }
-                    }
-                }
-            }
+            push_range_quads(
+                cache,
+                sel,
+                text_left,
+                text_right,
+                text_top,
+                line_height,
+                theme.selection_bg,
+                &mut selection_quads,
+            );
         }
 
         let cursor_quad = position_for_offset_in_cache(cache, cursor_offset).map(|pos| {
@@ -1469,6 +1570,7 @@ impl Render for SourceEditor {
                 this.apply_format(FormatAction::Link, cx);
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1479,6 +1581,88 @@ impl Render for SourceEditor {
 }
 
 // --- Layout geometry helpers ---
+
+#[allow(clippy::too_many_arguments)]
+fn push_range_quads(
+    cache: &LayoutCache,
+    range: Range<usize>,
+    text_left: Pixels,
+    text_right: Pixels,
+    text_top: Pixels,
+    line_height: Pixels,
+    color: gpui::Hsla,
+    out: &mut Vec<PaintQuad>,
+) {
+    if range.is_empty() {
+        return;
+    }
+    let start_idx = cache
+        .lines
+        .partition_point(|line| line.byte_range.end < range.start);
+    for line in &cache.lines[start_idx..] {
+        if line.byte_range.start > range.end {
+            break;
+        }
+        let local_start = range.start.saturating_sub(line.byte_range.start);
+        let line_len = line.byte_range.end - line.byte_range.start;
+        let local_end = range.end.saturating_sub(line.byte_range.start).min(line_len);
+        let includes_newline = range.end > line.byte_range.end;
+
+        let p_start = line
+            .wrapped
+            .position_for_index(local_start, line_height)
+            .unwrap_or(point(px(0.0), px(0.0)));
+        let p_end = line
+            .wrapped
+            .position_for_index(local_end, line_height)
+            .unwrap_or(point(px(0.0), px(0.0)));
+
+        let start_row = (f32::from(p_start.y) / f32::from(line_height)).round() as usize;
+        let end_row = (f32::from(p_end.y) / f32::from(line_height)).round() as usize;
+
+        if start_row == end_row {
+            let x0 = text_left + p_start.x;
+            let mut x1 = text_left + p_end.x;
+            if includes_newline {
+                x1 = (x1 + px(8.0)).min(text_right);
+            }
+            if x1 > x0 {
+                out.push(fill(
+                    Bounds::from_corners(
+                        point(x0, text_top + line.y_top + p_start.y),
+                        point(x1, text_top + line.y_top + p_start.y + line_height),
+                    ),
+                    color,
+                ));
+            }
+        } else {
+            for row in start_row..=end_row {
+                let row_y = text_top + line.y_top + line_height * (row as f32);
+                let x0 = if row == start_row {
+                    text_left + p_start.x
+                } else {
+                    text_left
+                };
+                let x1 = if row == end_row {
+                    let base = text_left + p_end.x;
+                    if includes_newline {
+                        (base + px(8.0)).min(text_right)
+                    } else {
+                        base
+                    }
+                } else {
+                    text_right
+                };
+                if x1 > x0 {
+                    out.push(fill(
+                        Bounds::from_corners(point(x0, row_y), point(x1, row_y + line_height)),
+                        color,
+                    ));
+                }
+            }
+        }
+    }
+}
 
 fn find_line_for_offset(cache: &LayoutCache, offset: usize) -> Option<&LaidOutLine> {
     let idx = cache

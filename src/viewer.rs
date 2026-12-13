@@ -4,19 +4,25 @@ use crate::markdown::{
     Block, Document, ListItemData, RichText, TableAlignment, TableData, parse_markdown,
 };
 use crate::math::LATEX_REFERENCE;
+use crate::search::{
+    SearchOptions, expand_replacement, find_matches, replace_all_matches,
+};
 use crate::settings::{SettingsChanged, SettingsModel};
 use crate::settings_window::SettingsWindow;
 use crate::taleflare::{TaleFlareEvent, start_taleflare_oneshot};
+use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, ThemeMode};
 use crate::welcome::WELCOME_MARKDOWN;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, ElementId, Entity, ExternalPaths, FocusHandle,
     Focusable, Font, FontFeatures, FontStyle, FontWeight, InteractiveText, IntoElement, KeyBinding,
-    PathPromptOptions, Render, ScrollHandle, SharedString, StrikethroughStyle, StyledText,
-    Subscription, TextRun, TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowHandle,
-    WindowOptions, actions, div, img, prelude::*, px, size,
+    MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point, Render, ScrollHandle,
+    SharedString, StrikethroughStyle, StyledText, Subscription, TextRun, TitlebarOptions,
+    UnderlineStyle, Window, WindowBounds, WindowHandle, WindowOptions, actions, div, img,
+    prelude::*, px, size,
 };
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,12 +37,18 @@ actions!(
         ReloadFile,
         ToggleOutline,
         ToggleSource,
+        ToggleSplit,
         ToggleTheme,
         ZoomIn,
         ZoomOut,
         ZoomReset,
         NavigateBack,
         NavigateForward,
+        OpenFind,
+        OpenReplace,
+        FindNextAction,
+        FindPrevAction,
+        DismissOverlay,
     ]
 );
 
@@ -51,6 +63,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleOutline, None),
         KeyBinding::new("ctrl-shift-b", ToggleOutline, None),
         KeyBinding::new("ctrl-u", ToggleSource, None),
+        KeyBinding::new("ctrl-shift-u", ToggleSplit, None),
         KeyBinding::new("ctrl-t", ToggleTheme, None),
         KeyBinding::new("ctrl-=", ZoomIn, None),
         KeyBinding::new("ctrl-+", ZoomIn, None),
@@ -58,6 +71,11 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("alt-left", NavigateBack, None),
         KeyBinding::new("alt-right", NavigateForward, None),
+        KeyBinding::new("ctrl-f", OpenFind, None),
+        KeyBinding::new("ctrl-h", OpenReplace, None),
+        KeyBinding::new("f3", FindNextAction, None),
+        KeyBinding::new("shift-f3", FindPrevAction, None),
+        KeyBinding::new("escape", DismissOverlay, None),
     ]);
 }
 
@@ -72,6 +90,13 @@ enum PendingAction {
     LoadPath { path: PathBuf, record_history: bool },
     NavigateBack,
     NavigateForward,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMode {
+    Preview,
+    Split,
+    Edit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +121,19 @@ impl DerivedMode {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ContextMenuTarget {
+    MainEditor,
+    DerivedEditor,
+    PreviewBlock { block_text: String, is_derived: bool },
+}
+
+#[derive(Clone, Debug)]
+struct ContextMenuState {
+    position: Point<Pixels>,
+    target: ContextMenuTarget,
+}
+
 pub struct MarkdownViewer {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
@@ -114,7 +152,7 @@ pub struct MarkdownViewer {
     history_forward: Vec<Option<PathBuf>>,
     theme_mode: ThemeMode,
     show_outline: bool,
-    show_source: bool,
+    view_mode: ViewMode,
     show_table_builder: bool,
     show_latex_ref: bool,
     table_cols: usize,
@@ -143,6 +181,19 @@ pub struct MarkdownViewer {
     ste_model_label: String,
     ste_review_reasons: Vec<String>,
     ste_error: Option<String>,
+    // Find / Replace
+    find_open: bool,
+    replace_open: bool,
+    find_field: Entity<TextField>,
+    replace_field: Entity<TextField>,
+    _find_sub: Subscription,
+    _replace_sub: Subscription,
+    search_options: SearchOptions,
+    search_matches: Vec<Range<usize>>,
+    search_active_idx: Option<usize>,
+    search_error: Option<String>,
+    // Right-click context menu
+    context_menu: Option<ContextMenuState>,
 }
 
 impl Focusable for MarkdownViewer {
@@ -172,6 +223,16 @@ impl MarkdownViewer {
                     this.is_dirty = this.raw_source != this.last_saved_source;
                     this.document = parse_markdown(&this.raw_source);
                     this.status_message = None;
+                    if this.find_open {
+                        this.recompute_search_matches(false, cx);
+                    }
+                    cx.notify();
+                }
+                EditorEvent::ContextMenu { position } => {
+                    this.context_menu = Some(ContextMenuState {
+                        position: *position,
+                        target: ContextMenuTarget::MainEditor,
+                    });
                     cx.notify();
                 }
             }
@@ -186,6 +247,51 @@ impl MarkdownViewer {
                     this.ste_raw = new_text;
                     this.ste_doc = parse_markdown(&this.ste_raw);
                     cx.notify();
+                }
+                EditorEvent::ContextMenu { position } => {
+                    this.context_menu = Some(ContextMenuState {
+                        position: *position,
+                        target: ContextMenuTarget::DerivedEditor,
+                    });
+                    cx.notify();
+                }
+            }
+        });
+
+        let init_theme = Theme::dark();
+        let find_field = cx.new(|cx| TextField::new("", "Find...", false, init_theme, cx));
+        let find_sub = cx.subscribe_in(&find_field, window, |this, _, event, window, cx| {
+            match event {
+                TextFieldEvent::Changed => {
+                    this.recompute_search_matches(true, cx);
+                }
+                TextFieldEvent::Submit => {
+                    this.find_next(cx);
+                }
+                TextFieldEvent::SubmitShift => {
+                    this.find_prev(cx);
+                }
+                TextFieldEvent::Cancel => {
+                    this.close_find_bar(window, cx);
+                }
+            }
+        });
+
+        let replace_field =
+            cx.new(|cx| TextField::new("", "Replace with...", false, init_theme, cx));
+        let replace_sub = cx.subscribe_in(&replace_field, window, |this, _, event, window, cx| {
+            match event {
+                TextFieldEvent::Changed => {
+                    cx.notify();
+                }
+                TextFieldEvent::Submit => {
+                    this.replace_current_match(cx);
+                }
+                TextFieldEvent::SubmitShift => {
+                    this.replace_all_in_document(cx);
+                }
+                TextFieldEvent::Cancel => {
+                    this.close_find_bar(window, cx);
                 }
             }
         });
@@ -213,7 +319,7 @@ impl MarkdownViewer {
             history_forward: Vec::new(),
             theme_mode: ThemeMode::Dark,
             show_outline: true,
-            show_source: false,
+            view_mode: ViewMode::Preview,
             show_table_builder: false,
             show_latex_ref: false,
             table_cols: 3,
@@ -241,6 +347,17 @@ impl MarkdownViewer {
             ste_model_label: String::new(),
             ste_review_reasons: Vec::new(),
             ste_error: None,
+            find_open: false,
+            replace_open: false,
+            find_field,
+            replace_field,
+            _find_sub: find_sub,
+            _replace_sub: replace_sub,
+            search_options: SearchOptions::default(),
+            search_matches: Vec::new(),
+            search_active_idx: None,
+            search_error: None,
+            context_menu: None,
         };
 
         if let Some(path) = initial_path {
@@ -280,6 +397,716 @@ impl MarkdownViewer {
         self.raw_source = normalized.clone();
         self.last_saved_source = normalized;
         self.is_dirty = false;
+        if self.find_open {
+            self.recompute_search_matches(false, cx);
+        }
+    }
+
+    // --- Find & Replace ---
+
+    fn open_find_bar(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.find_open = true;
+        if with_replace {
+            self.replace_open = true;
+        }
+        // Pre-fill Find with selected single-line editor text if any
+        if let Some(sel) = self.editor.read(cx).selected_text()
+            && !sel.is_empty()
+            && !sel.contains('\n')
+            && sel.len() <= 160
+        {
+            self.find_field.update(cx, |f, cx| {
+                f.set_text(sel, cx);
+                f.select_all_text(cx);
+            });
+        } else {
+            self.find_field.update(cx, |f, cx| f.select_all_text(cx));
+        }
+        self.recompute_search_matches(true, cx);
+        window.focus(&self.find_field.focus_handle(cx));
+        cx.notify();
+    }
+
+    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.replace_open = false;
+        self.search_matches.clear();
+        self.search_active_idx = None;
+        self.search_error = None;
+        self.editor.update(cx, |ed, cx| {
+            ed.set_search_highlights(Vec::new(), None, cx);
+        });
+        if self.is_editing() {
+            window.focus(&self.editor.focus_handle(cx));
+        } else {
+            window.focus(&self.focus_handle);
+        }
+        cx.notify();
+    }
+
+    fn recompute_search_matches(&mut self, jump_to_nearest: bool, cx: &mut Context<Self>) {
+        let query = self.find_field.read(cx).text().to_string();
+        let res = find_matches(&self.raw_source, &query, self.search_options);
+        self.search_error = res.error;
+        self.search_matches = res.matches;
+
+        if self.search_matches.is_empty() {
+            self.search_active_idx = None;
+        } else if jump_to_nearest {
+            let cursor = self.editor.read(cx).cursor_offset();
+            let idx = self
+                .search_matches
+                .iter()
+                .position(|r| r.start >= cursor)
+                .unwrap_or(0);
+            self.search_active_idx = Some(idx);
+            self.focus_active_match(cx);
+        } else {
+            let idx = self
+                .search_active_idx
+                .unwrap_or(0)
+                .min(self.search_matches.len() - 1);
+            self.search_active_idx = Some(idx);
+        }
+
+        self.sync_editor_search_highlights(cx);
+        cx.notify();
+    }
+
+    fn sync_editor_search_highlights(&mut self, cx: &mut Context<Self>) {
+        let matches = self.search_matches.clone();
+        let active = self.search_active_idx;
+        self.editor.update(cx, |ed, cx| {
+            ed.set_search_highlights(matches, active, cx);
+        });
+    }
+
+    fn focus_active_match(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.search_active_idx else {
+            return;
+        };
+        let Some(range) = self.search_matches.get(idx).cloned() else {
+            return;
+        };
+        if self.is_editing() {
+            self.editor.update(cx, |ed, cx| {
+                ed.select_range(range.clone(), cx);
+            });
+        }
+        if self.view_mode != ViewMode::Edit {
+            let query = self.find_field.read(cx).text().to_string();
+            if !query.is_empty() {
+                let mut seen = 0usize;
+                for (block_idx, block) in self.document.blocks.iter().enumerate() {
+                    let btxt = block_plain_text(block);
+                    let count = find_matches(&btxt, &query, self.search_options).matches.len();
+                    if count > 0 {
+                        if idx < seen + count {
+                            self.scroll_handle.scroll_to_top_of_item(block_idx);
+                            break;
+                        }
+                        seen += count;
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_next(&mut self, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            self.recompute_search_matches(true, cx);
+            return;
+        }
+        let next = match self.search_active_idx {
+            Some(i) => (i + 1) % self.search_matches.len(),
+            None => 0,
+        };
+        self.search_active_idx = Some(next);
+        self.focus_active_match(cx);
+        self.sync_editor_search_highlights(cx);
+        cx.notify();
+    }
+
+    fn find_prev(&mut self, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            self.recompute_search_matches(true, cx);
+            return;
+        }
+        let prev = match self.search_active_idx {
+            Some(0) | None => self.search_matches.len() - 1,
+            Some(i) => i - 1,
+        };
+        self.search_active_idx = Some(prev);
+        self.focus_active_match(cx);
+        self.sync_editor_search_highlights(cx);
+        cx.notify();
+    }
+
+    fn replace_current_match(&mut self, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let idx = self.search_active_idx.unwrap_or(0);
+        let Some(range) = self.search_matches.get(idx).cloned() else {
+            return;
+        };
+        let query = self.find_field.read(cx).text().to_string();
+        let replacement_tpl = self.replace_field.read(cx).text().to_string();
+        let matched = &self.raw_source[range.clone()];
+        let expanded = match expand_replacement(matched, &query, &replacement_tpl, self.search_options) {
+            Ok(s) => s,
+            Err(err) => {
+                self.search_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        let after_offset = range.start + expanded.len();
+        self.editor.update(cx, |ed, cx| {
+            ed.replace_range_with_undo(range, &expanded, cx);
+        });
+        // Recompute and advance to the next match after replacement
+        let res = find_matches(&self.raw_source, &query, self.search_options);
+        self.search_error = res.error;
+        self.search_matches = res.matches;
+        if self.search_matches.is_empty() {
+            self.search_active_idx = None;
+        } else {
+            let next = self
+                .search_matches
+                .iter()
+                .position(|r| r.start >= after_offset)
+                .unwrap_or(0);
+            self.search_active_idx = Some(next);
+            self.focus_active_match(cx);
+        }
+        self.sync_editor_search_highlights(cx);
+        cx.notify();
+    }
+
+    fn replace_all_in_document(&mut self, cx: &mut Context<Self>) {
+        let query = self.find_field.read(cx).text().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let replacement = self.replace_field.read(cx).text().to_string();
+        match replace_all_matches(&self.raw_source, &query, &replacement, self.search_options) {
+            Ok((new_text, count)) => {
+                if count > 0 {
+                    self.editor.update(cx, |ed, cx| {
+                        ed.replace_all_with_undo(new_text, cx);
+                    });
+                    self.status_message = Some(format!(
+                        "Replaced {count} {}",
+                        if count == 1 { "match" } else { "matches" }
+                    ));
+                } else {
+                    self.status_message = Some("No matches to replace".to_string());
+                }
+                self.recompute_search_matches(false, cx);
+            }
+            Err(err) => {
+                self.search_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_find_replace_bar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let query_empty = self.find_field.read(cx).text().is_empty();
+        let count_text = if let Some(err) = &self.search_error {
+            err.clone()
+        } else if query_empty {
+            String::new()
+        } else if self.search_matches.is_empty() {
+            "No matches".to_string()
+        } else {
+            let cur = self.search_active_idx.map(|i| i + 1).unwrap_or(1);
+            format!("{cur} / {}", self.search_matches.len())
+        };
+        let has_matches = !self.search_matches.is_empty();
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(theme.surface)
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            // Find row
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.fmt_button(
+                        "find-toggle-replace",
+                        if self.replace_open { "▾" } else { "▸" },
+                        self.replace_open,
+                        true,
+                        FontWeight::BOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.replace_open = !this.replace_open;
+                            if this.replace_open {
+                                window.focus(&this.replace_field.focus_handle(cx));
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().w(px(240.0)).child(self.find_field.clone()))
+                    .child(self.fmt_button(
+                        "find-opt-case",
+                        "Aa",
+                        self.search_options.case_sensitive,
+                        true,
+                        FontWeight::SEMIBOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.search_options.case_sensitive = !this.search_options.case_sensitive;
+                            this.recompute_search_matches(true, cx);
+                        }),
+                    ))
+                    .child(self.fmt_button(
+                        "find-opt-word",
+                        "W",
+                        self.search_options.whole_word,
+                        true,
+                        FontWeight::SEMIBOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.search_options.whole_word = !this.search_options.whole_word;
+                            this.recompute_search_matches(true, cx);
+                        }),
+                    ))
+                    .child(self.fmt_button(
+                        "find-opt-regex",
+                        ".*",
+                        self.search_options.use_regex,
+                        true,
+                        FontWeight::SEMIBOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.search_options.use_regex = !this.search_options.use_regex;
+                            this.recompute_search_matches(true, cx);
+                        }),
+                    ))
+                    .child(self.fmt_button(
+                        "find-prev-btn",
+                        "↑",
+                        false,
+                        has_matches,
+                        FontWeight::BOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| this.find_prev(cx)),
+                    ))
+                    .child(self.fmt_button(
+                        "find-next-btn",
+                        "↓",
+                        false,
+                        has_matches,
+                        FontWeight::BOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| this.find_next(cx)),
+                    ))
+                    .when(!count_text.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .text_xs()
+                                .text_color(if self.search_error.is_some() {
+                                    theme.error_text
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(count_text),
+                        )
+                    })
+                    .child(self.fmt_button(
+                        "find-close-btn",
+                        "✕",
+                        false,
+                        true,
+                        FontWeight::NORMAL,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, window, cx| this.close_find_bar(window, cx)),
+                    )),
+            )
+            // Replace row
+            .when(self.replace_open, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .pl(px(26.0))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(240.0)).child(self.replace_field.clone()))
+                        .child(self.fmt_button(
+                            "replace-one-btn",
+                            "Replace",
+                            false,
+                            has_matches,
+                            FontWeight::MEDIUM,
+                            FontStyle::Normal,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.replace_current_match(cx)),
+                        ))
+                        .child(self.fmt_button(
+                            "replace-all-btn",
+                            "Replace All",
+                            false,
+                            has_matches,
+                            FontWeight::MEDIUM,
+                            FontStyle::Normal,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.replace_all_in_document(cx)),
+                        ))
+                        .when(self.search_options.use_regex, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child("Supports $1, $2 capture groups"),
+                            )
+                        }),
+                )
+            })
+    }
+
+    fn render_context_menu(
+        &self,
+        menu: &ContextMenuState,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu_w = 210.0_f32;
+        let menu_h = match &menu.target {
+            ContextMenuTarget::PreviewBlock { .. } => 170.0_f32,
+            _ => 300.0_f32,
+        };
+        let vp = window.viewport_size();
+        let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);
+        let max_y = (f32::from(vp.height) - menu_h - 8.0).max(8.0);
+        let x = f32::from(menu.position.x).clamp(8.0, max_x);
+        let y = f32::from(menu.position.y).clamp(8.0, max_y);
+
+        let sep = || {
+            div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(3.0))
+                .bg(theme.border_subtle)
+                .into_any_element()
+        };
+
+        let make_item = |id: &'static str,
+                         label: &'static str,
+                         shortcut: &'static str,
+                         enabled: bool,
+                         on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App)>| {
+            div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .text_color(if enabled {
+                    theme.text
+                } else {
+                    theme.text_muted.opacity(0.42)
+                })
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .on_click(move |ev, win, cx| on_click(ev, win, cx))
+                })
+                .child(label)
+                .when(!shortcut.is_empty(), |el| {
+                    el.child(div().text_color(theme.text_muted).child(shortcut))
+                })
+                .into_any_element()
+        };
+
+        let mut items: Vec<AnyElement> = Vec::new();
+        match &menu.target {
+            ContextMenuTarget::MainEditor | ContextMenuTarget::DerivedEditor => {
+                let is_main = matches!(menu.target, ContextMenuTarget::MainEditor);
+                let ed = if is_main {
+                    self.editor.clone()
+                } else {
+                    self.ste_editor.clone()
+                };
+                let has_sel = ed.read(cx).has_selection();
+                let has_clip = cx.read_from_clipboard().and_then(|c| c.text()).is_some();
+                let can_undo = ed.read(cx).can_undo();
+                let can_redo = ed.read(cx).can_redo();
+
+                let ed1 = ed.clone();
+                items.push(make_item(
+                    "ctx-cut",
+                    "Cut",
+                    "Ctrl+X",
+                    has_sel,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        ed1.update(cx, |e, cx| e.cut_selection(cx));
+                        window.focus(&ed1.focus_handle(cx));
+                        cx.notify();
+                    })),
+                ));
+                let ed2 = ed.clone();
+                items.push(make_item(
+                    "ctx-copy",
+                    "Copy",
+                    "Ctrl+C",
+                    has_sel,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        ed2.update(cx, |e, cx| e.copy_selection(cx));
+                        this.status_message = Some("Copied selection".to_string());
+                        window.focus(&ed2.focus_handle(cx));
+                        cx.notify();
+                    })),
+                ));
+                let ed3 = ed.clone();
+                items.push(make_item(
+                    "ctx-paste",
+                    "Paste",
+                    "Ctrl+V",
+                    has_clip,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        ed3.update(cx, |e, cx| e.paste_clipboard(cx));
+                        window.focus(&ed3.focus_handle(cx));
+                        cx.notify();
+                    })),
+                ));
+                items.push(sep());
+                let ed4 = ed.clone();
+                items.push(make_item(
+                    "ctx-sel-word",
+                    "Select Word",
+                    "",
+                    true,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        ed4.update(cx, |e, cx| e.select_word_at_cursor(cx));
+                        window.focus(&ed4.focus_handle(cx));
+                        cx.notify();
+                    })),
+                ));
+                let ed5 = ed.clone();
+                items.push(make_item(
+                    "ctx-sel-line",
+                    "Select Line",
+                    "",
+                    true,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        ed5.update(cx, |e, cx| e.select_line_at_cursor(cx));
+                        window.focus(&ed5.focus_handle(cx));
+                        cx.notify();
+                    })),
+                ));
+                let ed6 = ed.clone();
+                items.push(make_item(
+                    "ctx-sel-all",
+                    "Select All",
+                    "Ctrl+A",
+                    true,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        ed6.update(cx, |e, cx| e.select_all_content(cx));
+                        window.focus(&ed6.focus_handle(cx));
+                        cx.notify();
+                    })),
+                ));
+                if is_main {
+                    items.push(sep());
+                    items.push(make_item(
+                        "ctx-find",
+                        "Find...",
+                        "Ctrl+F",
+                        true,
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            this.open_find_bar(false, window, cx);
+                        })),
+                    ));
+                    items.push(make_item(
+                        "ctx-replace",
+                        "Find & Replace...",
+                        "Ctrl+H",
+                        true,
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            this.open_find_bar(true, window, cx);
+                        })),
+                    ));
+                }
+                items.push(sep());
+                let ed7 = ed.clone();
+                items.push(make_item(
+                    "ctx-undo",
+                    "Undo",
+                    "Ctrl+Z",
+                    can_undo,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        ed7.update(cx, |e, cx| e.trigger_undo(cx));
+                        window.focus(&ed7.focus_handle(cx));
+                        cx.notify();
+                    })),
+                ));
+                let ed8 = ed.clone();
+                items.push(make_item(
+                    "ctx-redo",
+                    "Redo",
+                    "Ctrl+Y",
+                    can_redo,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        ed8.update(cx, |e, cx| e.trigger_redo(cx));
+                        window.focus(&ed8.focus_handle(cx));
+                        cx.notify();
+                    })),
+                ));
+            }
+            ContextMenuTarget::PreviewBlock {
+                block_text,
+                is_derived,
+            } => {
+                let text_copy = block_text.clone();
+                let is_derived = *is_derived;
+                items.push(make_item(
+                    "ctx-copy-block",
+                    "Copy Block Text",
+                    "",
+                    !text_copy.is_empty(),
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.copy_text(text_copy.clone(), "Copied block text", cx);
+                    })),
+                ));
+                items.push(make_item(
+                    "ctx-copy-md",
+                    if is_derived {
+                        "Copy Output Markdown"
+                    } else {
+                        "Copy Full Markdown"
+                    },
+                    "",
+                    true,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        let all = if is_derived {
+                            this.ste_raw.clone()
+                        } else {
+                            this.raw_source.clone()
+                        };
+                        this.copy_text(all, "Copied Markdown", cx);
+                    })),
+                ));
+                items.push(sep());
+                items.push(make_item(
+                    "ctx-preview-find",
+                    "Find...",
+                    "Ctrl+F",
+                    true,
+                    Box::new(cx.listener(|this, _, window, cx| {
+                        this.open_find_bar(false, window, cx);
+                    })),
+                ));
+                if !is_derived {
+                    items.push(make_item(
+                        "ctx-preview-split",
+                        "Open in Split View",
+                        "Ctrl+Shift+U",
+                        true,
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.set_view_mode(ViewMode::Split, window, cx);
+                        })),
+                    ));
+                    items.push(make_item(
+                        "ctx-preview-edit",
+                        "Edit Source",
+                        "Ctrl+U",
+                        true,
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.set_view_mode(ViewMode::Edit, window, cx);
+                        })),
+                    ));
+                } else {
+                    items.push(make_item(
+                        "ctx-derived-source",
+                        "Edit Output Source",
+                        "",
+                        true,
+                        Box::new(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.ste_view_override = Some(true);
+                            window.focus(&this.ste_editor.focus_handle(cx));
+                            cx.notify();
+                        })),
+                    ));
+                }
+            }
+        }
+
+        // Full-screen transparent backdrop + positioned floating menu
+        div()
+            .id("context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.context_menu = None;
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                this.context_menu = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("context-menu-card")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(menu_w))
+                    .p(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .children(items),
+            )
     }
 
     fn load_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -323,7 +1150,7 @@ impl MarkdownViewer {
         self.error_message = None;
         self.status_message = Some("New document".to_string());
         self.pending_action = None;
-        self.show_source = true;
+        self.view_mode = ViewMode::Edit;
         self.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
         self.source_scroll_handle
             .set_offset(gpui::point(px(0.0), px(0.0)));
@@ -581,15 +1408,35 @@ impl MarkdownViewer {
         }
     }
 
-    fn toggle_source_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_source = !self.show_source;
-        if self.show_source {
+    fn is_editing(&self) -> bool {
+        matches!(self.view_mode, ViewMode::Edit | ViewMode::Split)
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_mode = mode;
+        if self.is_editing() {
             window.focus(&self.editor.focus_handle(cx));
         } else {
             self.show_table_builder = false;
             window.focus(&self.focus_handle);
         }
         cx.notify();
+    }
+
+    fn toggle_source_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = match self.view_mode {
+            ViewMode::Preview => ViewMode::Edit,
+            ViewMode::Edit | ViewMode::Split => ViewMode::Preview,
+        };
+        self.set_view_mode(next, window, cx);
+    }
+
+    fn toggle_split_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = match self.view_mode {
+            ViewMode::Split => ViewMode::Preview,
+            ViewMode::Preview | ViewMode::Edit => ViewMode::Split,
+        };
+        self.set_view_mode(next, window, cx);
     }
 
     fn apply_format_action(
@@ -662,7 +1509,9 @@ impl MarkdownViewer {
     fn scroll_to_slug(&mut self, slug: &str, cx: &mut Context<Self>) {
         let target = slug.to_lowercase();
         if let Some(entry) = self.document.toc.iter().find(|e| e.slug == target) {
-            self.show_source = false;
+            if self.view_mode == ViewMode::Edit {
+                self.view_mode = ViewMode::Preview;
+            }
             self.scroll_handle.scroll_to_top_of_item(entry.block_index);
             cx.notify();
         }
@@ -675,12 +1524,13 @@ impl MarkdownViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.show_source {
+        if self.is_editing() {
             self.editor.update(cx, |ed, cx| {
                 ed.jump_to_offset(source_offset, cx);
             });
             window.focus(&self.editor.focus_handle(cx));
-        } else {
+        }
+        if self.view_mode != ViewMode::Edit {
             self.scroll_handle.scroll_to_top_of_item(block_index);
         }
         cx.notify();
@@ -1194,14 +2044,42 @@ impl MarkdownViewer {
                             cx.notify();
                         }),
                     ))
-                    .child(self.toolbar_button(
-                        "source-btn",
-                        if self.show_source { "Preview" } else { "Edit" },
-                        self.show_source,
-                        true,
-                        theme,
-                        cx.listener(|this, _, window, cx| this.toggle_source_mode(window, cx)),
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(self.toolbar_button(
+                                "mode-preview-btn",
+                                "Preview",
+                                self.view_mode == ViewMode::Preview,
+                                true,
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.set_view_mode(ViewMode::Preview, window, cx);
+                                }),
+                            ))
+                            .child(self.toolbar_button(
+                                "mode-split-btn",
+                                "Split",
+                                self.view_mode == ViewMode::Split,
+                                true,
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.set_view_mode(ViewMode::Split, window, cx);
+                                }),
+                            ))
+                            .child(self.toolbar_button(
+                                "mode-edit-btn",
+                                "Edit",
+                                self.view_mode == ViewMode::Edit,
+                                true,
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.set_view_mode(ViewMode::Edit, window, cx);
+                                }),
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1521,6 +2399,23 @@ impl MarkdownViewer {
                 cx.listener(|this, _, window, cx| {
                     this.editor.update(cx, |ed, cx| ed.trigger_redo(cx));
                     window.focus(&this.editor.focus_handle(cx));
+                }),
+            ))
+            .child(sep())
+            .child(self.fmt_button(
+                "fmt-find",
+                "Find / Replace",
+                self.find_open,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    if this.find_open {
+                        this.close_find_bar(window, cx);
+                    } else {
+                        this.open_find_bar(true, window, cx);
+                    }
                 }),
             ))
     }
@@ -2273,7 +3168,7 @@ impl MarkdownViewer {
             None => "Built-in welcome document — drop any .md file to open".to_string(),
         };
         let stats = &self.document.stats;
-        let stats_text = if self.show_source {
+        let stats_text = if self.is_editing() {
             let (line, col) = self.editor.read(cx).cursor_line_col();
             format!(
                 "Ln {line}, Col {col}  ·  {} words  ·  {} lines  ·  {} headings",
@@ -2322,28 +3217,20 @@ impl MarkdownViewer {
             .child(div().flex_shrink_0().pl(px(12.0)).child(stats_text))
     }
 
-    fn render_source_view(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .child(self.editor.clone())
-            .when(self.show_latex_ref, |el| {
-                el.child(self.render_latex_ref_panel(theme, cx))
-            })
-    }
-
     fn compute_doc_content_width(&self, window: &Window) -> f32 {
         let sidebar_w = if self.show_outline { 240.0 } else { 0.0 };
-        let viewport_w: f32 = window.viewport_size().width.into();
-        let workspace_w = (viewport_w - sidebar_w).max(360.0);
-        let pane_w = if self.ste_open {
-            workspace_w * 0.5
+        let latex_w = if self.is_editing() && self.show_latex_ref {
+            270.0
         } else {
-            workspace_w
+            0.0
         };
-        let avail_w = (pane_w - 72.0).max(240.0);
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let workspace_w = (viewport_w - sidebar_w - latex_w).max(360.0);
+        let pane_count = 1.0
+            + if self.view_mode == ViewMode::Split { 1.0 } else { 0.0 }
+            + if self.ste_open { 1.0 } else { 0.0 };
+        let pane_w = workspace_w / pane_count;
+        let avail_w = (pane_w - 72.0).max(220.0);
         avail_w.min(1120.0)
     }
 
@@ -2360,12 +3247,28 @@ impl MarkdownViewer {
             .document
             .blocks
             .iter()
-            .map(|block| {
+            .enumerate()
+            .map(|(b_idx, block)| {
                 let rendered =
                     self.render_block(block, content_width, theme, &mut id_counter, cx);
+                let plain = block_plain_text(block);
                 div()
+                    .id(("doc-block", b_idx))
                     .w(px(content_width))
                     .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.context_menu = Some(ContextMenuState {
+                                position: ev.position,
+                                target: ContextMenuTarget::PreviewBlock {
+                                    block_text: plain.clone(),
+                                    is_derived: false,
+                                },
+                            });
+                            cx.notify();
+                        }),
+                    )
                     .child(rendered)
                     .into_any_element()
             })
@@ -2395,7 +3298,9 @@ impl MarkdownViewer {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let show_source = self.ste_view_override.unwrap_or(self.show_source);
+        let show_source = self
+            .ste_view_override
+            .unwrap_or(self.view_mode == ViewMode::Edit);
         let has_content = !self.ste_raw.trim().is_empty();
         let default_name = default_derived_filename(self.current_path.as_deref(), self.ste_mode);
         let panel_title = self.ste_mode.panel_title();
@@ -2430,12 +3335,28 @@ impl MarkdownViewer {
                 .ste_doc
                 .blocks
                 .iter()
-                .map(|block| {
+                .enumerate()
+                .map(|(b_idx, block)| {
                     let rendered =
                         self.render_block(block, content_width, theme, &mut id_counter, cx);
+                    let plain = block_plain_text(block);
                     div()
+                        .id(("ste-block", b_idx))
                         .w(px(content_width))
                         .flex_shrink_0()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                this.context_menu = Some(ContextMenuState {
+                                    position: ev.position,
+                                    target: ContextMenuTarget::PreviewBlock {
+                                        block_text: plain.clone(),
+                                        is_derived: true,
+                                    },
+                                });
+                                cx.notify();
+                            }),
+                        )
                         .child(rendered)
                         .into_any_element()
                 })
@@ -3220,7 +4141,17 @@ impl MarkdownViewer {
             return div().into_any_element();
         }
 
-        let runs = build_text_runs(rt, base_color, base_weight, theme);
+        let highlight_ranges = if self.find_open {
+            let query = self.find_field.read(cx).text();
+            if !query.is_empty() {
+                find_matches(&rt.text, query, self.search_options).matches
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let runs = build_text_runs(rt, base_color, base_weight, theme, &highlight_ranges);
         let styled = StyledText::new(rt.text.clone()).with_runs(runs);
 
         if rt.links.is_empty() {
@@ -3250,8 +4181,9 @@ fn build_text_runs(
     base_color: gpui::Hsla,
     base_weight: FontWeight,
     theme: Theme,
+    highlights: &[Range<usize>],
 ) -> Vec<TextRun> {
-    let mut runs = Vec::new();
+    let mut base_runs = Vec::new();
     let mut cursor = 0usize;
 
     let make_font = |family: &'static str, weight: FontWeight, style: FontStyle| Font {
@@ -3264,14 +4196,17 @@ fn build_text_runs(
 
     for span in &rt.spans {
         if span.range.start > cursor {
-            runs.push(TextRun {
-                len: span.range.start - cursor,
-                font: make_font(UI_FONT, base_weight, FontStyle::Normal),
-                color: base_color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            });
+            base_runs.push((
+                cursor..span.range.start,
+                TextRun {
+                    len: span.range.start - cursor,
+                    font: make_font(UI_FONT, base_weight, FontStyle::Normal),
+                    color: base_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                },
+            ));
         }
 
         let len = span.range.end.saturating_sub(span.range.start);
@@ -3317,29 +4252,134 @@ fn build_text_runs(
             thickness: px(1.0),
         });
 
-        runs.push(TextRun {
-            len,
-            font: make_font(family, weight, font_style),
-            color,
-            background_color,
-            underline,
-            strikethrough,
-        });
+        base_runs.push((
+            span.range.clone(),
+            TextRun {
+                len,
+                font: make_font(family, weight, font_style),
+                color,
+                background_color,
+                underline,
+                strikethrough,
+            },
+        ));
         cursor = span.range.end;
     }
 
     if cursor < rt.text.len() {
-        runs.push(TextRun {
-            len: rt.text.len() - cursor,
-            font: make_font(UI_FONT, base_weight, FontStyle::Normal),
-            color: base_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
+        base_runs.push((
+            cursor..rt.text.len(),
+            TextRun {
+                len: rt.text.len() - cursor,
+                font: make_font(UI_FONT, base_weight, FontStyle::Normal),
+                color: base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            },
+        ));
     }
 
-    runs
+    if highlights.is_empty() {
+        return base_runs.into_iter().map(|(_, r)| r).collect();
+    }
+
+    // Split runs along search highlight boundaries
+    let mut out = Vec::with_capacity(base_runs.len() + highlights.len() * 2);
+    for (range, run) in base_runs {
+        let mut pos = range.start;
+        for hl in highlights {
+            if hl.end <= pos {
+                continue;
+            }
+            if hl.start >= range.end {
+                break;
+            }
+            let inter_start = hl.start.max(pos);
+            let inter_end = hl.end.min(range.end);
+            if inter_start > pos {
+                let mut before = run.clone();
+                before.len = inter_start - pos;
+                out.push(before);
+            }
+            if inter_end > inter_start {
+                let mut mid = run.clone();
+                mid.len = inter_end - inter_start;
+                mid.background_color = Some(theme.search_active_bg);
+                out.push(mid);
+            }
+            pos = inter_end;
+        }
+        if pos < range.end {
+            let mut tail = run;
+            tail.len = range.end - pos;
+            out.push(tail);
+        }
+    }
+    out
+}
+
+fn block_plain_text(block: &Block) -> String {
+    match block {
+        Block::Heading { text, .. } | Block::Paragraph(text) => text.text.clone(),
+        Block::CodeBlock { code, .. } => code.clone(),
+        Block::MathBlock { raw, .. } => raw.clone(),
+        Block::BlockQuote(inner) => inner
+            .iter()
+            .map(block_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Block::List {
+            ordered_start,
+            items,
+        } => items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let prefix = match (item.checked, ordered_start) {
+                    (Some(true), _) => "[x] ".to_string(),
+                    (Some(false), _) => "[ ] ".to_string(),
+                    (None, Some(start)) => format!("{}. ", start + i as u64),
+                    (None, None) => "- ".to_string(),
+                };
+                let body = item
+                    .blocks
+                    .iter()
+                    .map(block_plain_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("{prefix}{body}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Block::Table(table) => {
+            let mut lines = Vec::new();
+            let header = table
+                .headers
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\t");
+            lines.push(header);
+            for row in &table.rows {
+                lines.push(
+                    row.iter()
+                        .map(|c| c.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\t"),
+                );
+            }
+            lines.join("\n")
+        }
+        Block::Image { alt, url } => {
+            if alt.is_empty() {
+                url.clone()
+            } else {
+                alt.clone()
+            }
+        }
+        Block::Rule => "---".to_string(),
+    }
 }
 
 impl Render for MarkdownViewer {
@@ -3355,10 +4395,13 @@ impl Render for MarkdownViewer {
         self.ste_editor.update(cx, |ed, _| {
             ed.set_appearance(theme, theme_key, self.zoom);
         });
+        self.find_field.update(cx, |f, _| f.set_theme(theme));
+        self.replace_field.update(cx, |f, _| f.set_theme(theme));
         self.update_window_title(window);
 
         div()
             .id("simplemd-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -3388,6 +4431,9 @@ impl Render for MarkdownViewer {
             .on_action(cx.listener(|this, _: &ToggleSource, window, cx| {
                 this.toggle_source_mode(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSplit, window, cx| {
+                this.toggle_split_mode(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.theme_mode = match this.theme_mode {
                     ThemeMode::Dark => ThemeMode::Light,
@@ -3410,17 +4456,44 @@ impl Render for MarkdownViewer {
             .on_action(cx.listener(|this, _: &NavigateForward, window, cx| {
                 this.navigate_forward(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenFind, window, cx| {
+                this.open_find_bar(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenReplace, window, cx| {
+                this.open_find_bar(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindNextAction, _, cx| {
+                if this.find_open {
+                    this.find_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindPrevAction, _, cx| {
+                if this.find_open {
+                    this.find_prev(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.context_menu.is_some() {
+                    this.context_menu = None;
+                    cx.notify();
+                } else if this.find_open {
+                    this.close_find_bar(window, cx);
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if let Some(first) = paths.paths().first() {
                     this.request_load_file(first.clone(), true, window, cx);
                 }
             }))
             .child(self.render_toolbar(theme, cx))
-            .when(self.show_source, |el| {
+            .when(self.is_editing(), |el| {
                 el.child(self.render_format_bar(theme, cx))
             })
-            .when(self.show_source && self.show_table_builder, |el| {
+            .when(self.is_editing() && self.show_table_builder, |el| {
                 el.child(self.render_table_builder(theme, cx))
+            })
+            .when(self.find_open, |el| {
+                el.child(self.render_find_replace_bar(theme, cx))
             })
             .when(self.pending_action.is_some(), |el| {
                 el.child(self.render_unsaved_banner(theme, cx))
@@ -3463,16 +4536,35 @@ impl Render for MarkdownViewer {
                     .when(self.show_outline, |el| {
                         el.child(self.render_outline(theme, cx))
                     })
-                    .child(if self.show_source {
-                        self.render_source_view(theme, cx).into_any_element()
-                    } else {
-                        self.render_document(theme, window, cx).into_any_element()
+                    .when(self.is_editing(), |el| el.child(self.editor.clone()))
+                    .when(self.view_mode != ViewMode::Edit, |el| {
+                        let preview = self.render_document(theme, window, cx);
+                        if self.view_mode == ViewMode::Split {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .border_l_1()
+                                    .border_color(theme.border)
+                                    .child(preview),
+                            )
+                        } else {
+                            el.child(preview)
+                        }
+                    })
+                    .when(self.is_editing() && self.show_latex_ref, |el| {
+                        el.child(self.render_latex_ref_panel(theme, cx))
                     })
                     .when(self.ste_open, |el| {
                         el.child(self.render_ste_split_pane(theme, window, cx))
                     }),
             )
             .child(self.render_status_bar(theme, cx))
+            .when_some(self.context_menu.clone(), |el, m| {
+                el.child(self.render_context_menu(&m, theme, window, cx))
+            })
     }
 }
 

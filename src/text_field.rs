@@ -26,6 +26,9 @@ actions!(
         FieldCopy,
         FieldCut,
         FieldPaste,
+        FieldSubmit,
+        FieldSubmitShift,
+        FieldCancel,
     ]
 );
 
@@ -46,12 +49,18 @@ pub fn register_text_field_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-c", FieldCopy, ctx),
         KeyBinding::new("ctrl-x", FieldCut, ctx),
         KeyBinding::new("ctrl-v", FieldPaste, ctx),
+        KeyBinding::new("enter", FieldSubmit, ctx),
+        KeyBinding::new("shift-enter", FieldSubmitShift, ctx),
+        KeyBinding::new("escape", FieldCancel, ctx),
     ]);
 }
 
 #[derive(Clone, Debug)]
 pub enum TextFieldEvent {
     Changed,
+    Submit,
+    SubmitShift,
+    Cancel,
 }
 
 pub struct TextField {
@@ -109,6 +118,12 @@ impl TextField {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        cx.notify();
+    }
+
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
         cx.notify();
     }
 
@@ -667,6 +682,15 @@ impl Render for TextField {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|_, _: &FieldSubmit, _, cx| {
+                cx.emit(TextFieldEvent::Submit);
+            }))
+            .on_action(cx.listener(|_, _: &FieldSubmitShift, _, cx| {
+                cx.emit(TextFieldEvent::SubmitShift);
+            }))
+            .on_action(cx.listener(|_, _: &FieldCancel, _, cx| {
+                cx.emit(TextFieldEvent::Cancel);
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

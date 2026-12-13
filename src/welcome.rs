@@ -15,7 +15,8 @@ A fast, GPU-accelerated Markdown viewer and editor written in Rust with [Zed's G
 | `Ctrl+O` | Open a Markdown file |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+R` / `F5` | Reload the current file from disk |
-| `Ctrl+U` | Toggle Preview / Source Editor |
+| `Ctrl+U` / `Ctrl+Shift+U` | Toggle Preview / Edit / Live Split |
+| `Ctrl+F` / `Ctrl+H` | Find / Find & Replace (plain, whole-word, or regex) |
 | `Ctrl+B` / `Ctrl+Shift+B` | Bold (in Editor) / Toggle Outline sidebar |
 | `Ctrl+I` / `Ctrl+E` / `Ctrl+K` | Italic / Inline Code / Link (in Editor) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo (in Editor) |
