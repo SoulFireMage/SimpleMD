@@ -10,6 +10,7 @@ A fast, lightweight, GPU-accelerated Markdown viewer & editor built in Rust usin
   - **Common**: H1–H3, Bold, Italic, Strikethrough, Inline Code, Link, Bullet List, Numbered List, Blockquote.
   - **Auxiliary**: Task List, Fenced Code Block, interactive **Table Builder** (presets + custom columns/rows/alignment), interactive **LaTeX Quick Reference** drawer (click any structure or Greek/math symbol to insert), Image, Callout Note, and Horizontal Rule.
 - **New, Save & Save As**: `Ctrl+N`, `Ctrl+S`, and `Ctrl+Shift+S` with native Save dialog, line-ending preservation, modified indicator, and unsaved-changes confirmation before discarding edits.
+- **ASD-STE100 Conversion & Settings**: Configure DPAPI-encrypted API keys and model selections for **OpenRouter** (with Model Family → Model Name filtering and live catalog refresh), **Claude**, **OpenAI**, and **Gemini**. Once a key is saved and your document is saved on disk, click **Create ASD-STE100 Version** to stream the Simplified Technical English rewrite side-by-side in both Preview and Edit modes and save it as `[original-filename]-STE.md`.
 - **Interactive Links**: External URLs open in your browser, `#heading` anchors jump smoothly within the document, and relative `.md` links navigate right inside SimpleMD with **Back / Forward** history.
 - **Collapsible Outline**: Click any heading in the left sidebar to jump directly to that section (in both Preview and Source Editor).
 - **Dark & Light Themes**: Instant theme switching (`Ctrl+T`).

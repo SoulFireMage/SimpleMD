@@ -1,18 +1,24 @@
 use crate::editor::{EditorEvent, FormatAction, SourceEditor, TableAlign};
+use crate::llm::{StreamEvent, start_ste100_stream, strip_outer_markdown_fence};
 use crate::markdown::{
     Block, Document, ListItemData, RichText, TableAlignment, TableData, parse_markdown,
 };
 use crate::math::LATEX_REFERENCE;
+use crate::settings::{SettingsChanged, SettingsModel};
+use crate::settings_window::SettingsWindow;
 use crate::theme::{Theme, ThemeMode};
 use crate::welcome::WELCOME_MARKDOWN;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, ElementId, Entity, ExternalPaths, FocusHandle,
+    AnyElement, App, Bounds, ClipboardItem, Context, ElementId, Entity, ExternalPaths, FocusHandle,
     Focusable, Font, FontFeatures, FontStyle, FontWeight, InteractiveText, IntoElement, KeyBinding,
     PathPromptOptions, Render, ScrollHandle, SharedString, StrikethroughStyle, StyledText,
-    Subscription, TextRun, UnderlineStyle, Window, actions, div, img, prelude::*, px,
+    Subscription, TextRun, TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowHandle,
+    WindowOptions, actions, div, img, prelude::*, px, size,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 actions!(
     simplemd,
@@ -96,6 +102,21 @@ pub struct MarkdownViewer {
     error_message: Option<String>,
     pending_action: Option<PendingAction>,
     last_window_title: String,
+    // Settings & ASD-STE100 split pane
+    settings: Entity<SettingsModel>,
+    _settings_sub: Subscription,
+    settings_window: Option<WindowHandle<SettingsWindow>>,
+    ste_open: bool,
+    ste_loading: bool,
+    ste_cancel: Option<Arc<AtomicBool>>,
+    ste_raw: String,
+    ste_doc: Document,
+    ste_editor: Entity<SourceEditor>,
+    _ste_editor_sub: Subscription,
+    ste_preview_scroll: ScrollHandle,
+    ste_view_override: Option<bool>,
+    ste_model_label: String,
+    ste_error: Option<String>,
 }
 
 impl Focusable for MarkdownViewer {
@@ -105,7 +126,12 @@ impl Focusable for MarkdownViewer {
 }
 
 impl MarkdownViewer {
-    pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_path: Option<PathBuf>,
+        settings: Entity<SettingsModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
 
@@ -123,6 +149,24 @@ impl MarkdownViewer {
                     cx.notify();
                 }
             }
+        });
+
+        let ste_source_scroll = ScrollHandle::new();
+        let ste_editor = cx.new(|cx| SourceEditor::new(ste_source_scroll, cx));
+        let ste_editor_sub = cx.subscribe(&ste_editor, |this, ed, event, cx| {
+            match event {
+                EditorEvent::Changed => {
+                    let new_text = ed.read(cx).text().to_string();
+                    this.ste_raw = new_text;
+                    this.ste_doc = parse_markdown(&this.ste_raw);
+                    cx.notify();
+                }
+            }
+        });
+
+        let settings_sub = cx.subscribe(&settings, |this, _, _: &SettingsChanged, cx| {
+            this.status_message = Some("Settings saved".to_string());
+            cx.notify();
         });
 
         let mut viewer = Self {
@@ -154,6 +198,20 @@ impl MarkdownViewer {
             error_message: None,
             pending_action: None,
             last_window_title: String::new(),
+            settings,
+            _settings_sub: settings_sub,
+            settings_window: None,
+            ste_open: false,
+            ste_loading: false,
+            ste_cancel: None,
+            ste_raw: String::new(),
+            ste_doc: Document::default(),
+            ste_editor,
+            _ste_editor_sub: ste_editor_sub,
+            ste_preview_scroll: ScrollHandle::new(),
+            ste_view_override: None,
+            ste_model_label: String::new(),
+            ste_error: None,
         };
 
         if let Some(path) = initial_path {
@@ -633,6 +691,189 @@ impl MarkdownViewer {
         }
     }
 
+    fn can_create_ste100(&self, cx: &Context<Self>) -> bool {
+        self.settings.read(cx).settings.has_any_api_key()
+            && self.current_path.is_some()
+            && !self.is_dirty
+    }
+
+    fn open_settings_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window
+            && handle
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok()
+        {
+            return;
+        }
+
+        let bounds = Bounds::centered(None, size(px(780.0), px(640.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Settings — SimpleMD".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let store = self.settings.clone();
+        let theme_mode = self.theme_mode;
+        if let Ok(handle) = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| SettingsWindow::new(store, theme_mode, window, cx))
+        }) {
+            self.settings_window = Some(handle);
+        }
+    }
+
+    fn cancel_ste_stream(&mut self) {
+        if let Some(flag) = self.ste_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.ste_loading = false;
+    }
+
+    fn start_ste100_conversion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_create_ste100(cx) {
+            self.status_message = Some(
+                "Save the document and configure an API key in Settings first".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let Some((provider, cfg)) = self.settings.read(cx).settings.resolved_active() else {
+            self.status_message = Some("Configure an API key in Settings first".to_string());
+            cx.notify();
+            return;
+        };
+
+        self.cancel_ste_stream();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.ste_cancel = Some(cancel_flag.clone());
+
+        self.ste_open = true;
+        self.ste_loading = true;
+        self.ste_error = None;
+        self.ste_view_override = None;
+        self.ste_raw.clear();
+        self.ste_doc = Document::default();
+        self.ste_editor.update(cx, |ed, cx| ed.set_text("", cx));
+        self.ste_preview_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.ste_model_label = format!("{} · {}", provider.display_name(), cfg.selected_model);
+        self.status_message = Some(format!("Generating ASD-STE100 via {}...", provider.display_name()));
+
+        let rx = start_ste100_stream(
+            provider,
+            cfg.api_key,
+            cfg.selected_model,
+            self.raw_source.clone(),
+            cancel_flag.clone(),
+        );
+
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    let _ = this.update_in(cx, |viewer, _window, cx| {
+                        viewer.ste_loading = false;
+                        viewer.ste_cancel = None;
+                        viewer.status_message = Some("ASD-STE100 cancelled".to_string());
+                        cx.notify();
+                    });
+                    break;
+                }
+
+                let mut done = false;
+                let _ = this.update_in(cx, |viewer, _window, cx| {
+                    match ev {
+                        StreamEvent::Delta(chunk) => {
+                            viewer.ste_raw.push_str(&chunk);
+                            viewer.ste_doc = parse_markdown(&viewer.ste_raw);
+                            let txt = viewer.ste_raw.clone();
+                            viewer.ste_editor.update(cx, |ed, cx| ed.set_text(&txt, cx));
+                        }
+                        StreamEvent::Done => {
+                            let cleaned = strip_outer_markdown_fence(&viewer.ste_raw);
+                            viewer.ste_raw = cleaned.clone();
+                            viewer.ste_doc = parse_markdown(&viewer.ste_raw);
+                            viewer
+                                .ste_editor
+                                .update(cx, |ed, cx| ed.set_text(&cleaned, cx));
+                            viewer.ste_loading = false;
+                            viewer.ste_cancel = None;
+                            viewer.status_message = Some("ASD-STE100 version ready".to_string());
+                            done = true;
+                        }
+                        StreamEvent::Cancelled => {
+                            viewer.ste_loading = false;
+                            viewer.ste_cancel = None;
+                            viewer.status_message = Some("ASD-STE100 cancelled".to_string());
+                            done = true;
+                        }
+                        StreamEvent::Error(err) => {
+                            viewer.ste_loading = false;
+                            viewer.ste_cancel = None;
+                            viewer.ste_error = Some(err);
+                            viewer.status_message = None;
+                            done = true;
+                        }
+                    }
+                    cx.notify();
+                });
+
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    fn save_ste_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ste_raw.trim().is_empty() {
+            return;
+        }
+        let directory = self
+            .current_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let suggested_name = default_ste_filename(self.current_path.as_deref());
+        let content_to_save = self.ste_editor.read(cx).text_for_save();
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let _ = this.update_in(cx, |viewer, _window, cx| {
+                    match fs::write(&path, &content_to_save) {
+                        Ok(()) => {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("STE file")
+                                .to_string();
+                            viewer.status_message = Some(format!("Saved {name}"));
+                            viewer.ste_error = None;
+                        }
+                        Err(err) => {
+                            viewer.ste_error =
+                                Some(format!("Could not save {}: {err}", path.display()));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn render_toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let can_back = !self.history_back.is_empty();
         let can_forward = !self.history_forward.is_empty();
@@ -758,6 +999,30 @@ impl MarkdownViewer {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
+                    .child(self.toolbar_button(
+                        "ste-create-btn",
+                        if self.ste_loading {
+                            "Generating STE-100..."
+                        } else {
+                            "Create ASD-STE100 Version"
+                        },
+                        self.ste_open,
+                        self.can_create_ste100(cx) && !self.ste_loading,
+                        theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.start_ste100_conversion(window, cx);
+                        }),
+                    ))
+                    .child(self.toolbar_button(
+                        "settings-btn",
+                        "Settings",
+                        false,
+                        true,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_settings_window(cx);
+                        }),
+                    ))
                     .child(self.toolbar_button(
                         "outline-btn",
                         "Outline",
@@ -1909,16 +2174,26 @@ impl MarkdownViewer {
             })
     }
 
+    fn compute_doc_content_width(&self, window: &Window) -> f32 {
+        let sidebar_w = if self.show_outline { 240.0 } else { 0.0 };
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let workspace_w = (viewport_w - sidebar_w).max(360.0);
+        let pane_w = if self.ste_open {
+            workspace_w * 0.5
+        } else {
+            workspace_w
+        };
+        let avail_w = (pane_w - 72.0).max(240.0);
+        avail_w.min(1120.0)
+    }
+
     fn render_document(
         &self,
         theme: Theme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sidebar_w = if self.show_outline { 240.0 } else { 0.0 };
-        let viewport_w: f32 = window.viewport_size().width.into();
-        let avail_w = (viewport_w - sidebar_w - 72.0).max(320.0);
-        let content_width = avail_w.min(1120.0);
+        let content_width = self.compute_doc_content_width(window);
 
         let mut id_counter: usize = 0;
         let blocks: Vec<AnyElement> = self
@@ -1952,6 +2227,210 @@ impl MarkdownViewer {
             .gap(self.s(14.0))
             .children(blocks)
             .child(div().h(px(48.0)).flex_shrink_0())
+    }
+
+    fn render_ste_split_pane(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let show_source = self.ste_view_override.unwrap_or(self.show_source);
+        let has_content = !self.ste_raw.trim().is_empty();
+        let default_name = default_ste_filename(self.current_path.as_deref());
+
+        let body: AnyElement = if show_source {
+            self.ste_editor.clone().into_any_element()
+        } else {
+            let content_width = self.compute_doc_content_width(window);
+            let mut id_counter: usize = 100_000;
+            let blocks: Vec<AnyElement> = self
+                .ste_doc
+                .blocks
+                .iter()
+                .map(|block| {
+                    let rendered =
+                        self.render_block(block, content_width, theme, &mut id_counter, cx);
+                    div()
+                        .w(px(content_width))
+                        .flex_shrink_0()
+                        .child(rendered)
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .id("ste-doc-scroll")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .overflow_y_scroll()
+                .track_scroll(&self.ste_preview_scroll)
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(px(32.0))
+                .py(px(24.0))
+                .gap(self.s(14.0))
+                .when(blocks.is_empty() && self.ste_loading, |el| {
+                    el.child(
+                        div()
+                            .pt(px(24.0))
+                            .text_sm()
+                            .text_color(theme.text_muted)
+                            .child("Rewriting document in ASD-STE100..."),
+                    )
+                })
+                .children(blocks)
+                .child(div().h(px(48.0)).flex_shrink_0())
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(theme.border)
+            .bg(theme.bg)
+            // Split pane header
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .bg(theme.surface)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.heading)
+                                    .child("ASD-STE100"),
+                            )
+                            .when(!self.ste_model_label.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.badge_bg)
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child(self.ste_model_label.clone()),
+                                )
+                            })
+                            .when(self.ste_loading, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.accent.opacity(0.2))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .child("Streaming..."),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .when(self.ste_loading, |el| {
+                                el.child(self.toolbar_button(
+                                    "ste-cancel-btn",
+                                    "Cancel",
+                                    false,
+                                    true,
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_ste_stream();
+                                        this.status_message =
+                                            Some("ASD-STE100 cancelled".to_string());
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(self.toolbar_button(
+                                "ste-mode-toggle",
+                                if show_source { "Preview" } else { "Source" },
+                                show_source,
+                                true,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.ste_view_override = Some(!show_source);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.toolbar_button(
+                                "ste-copy-btn",
+                                "Copy",
+                                false,
+                                has_content,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    let text = this.ste_raw.clone();
+                                    this.copy_text(text, "Copied ASD-STE100 Markdown", cx);
+                                }),
+                            ))
+                            .child(self.toolbar_button(
+                                "ste-save-btn",
+                                format!("Save ({default_name})"),
+                                has_content && !self.ste_loading,
+                                has_content && !self.ste_loading,
+                                theme,
+                                cx.listener(|this, _, window, cx| {
+                                    this.save_ste_version(window, cx);
+                                }),
+                            ))
+                            .child(self.toolbar_button(
+                                "ste-close-btn",
+                                "✕",
+                                false,
+                                true,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cancel_ste_stream();
+                                    this.ste_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            // Error banner inside STE pane
+            .when_some(self.ste_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .bg(theme.error_bg)
+                        .border_b_1()
+                        .border_color(theme.error_text.opacity(0.4))
+                        .text_xs()
+                        .text_color(theme.error_text)
+                        .child(err),
+                )
+            })
+            .child(body)
     }
 
     fn render_block(
@@ -2629,6 +3108,9 @@ impl Render for MarkdownViewer {
         self.editor.update(cx, |ed, _| {
             ed.set_appearance(theme, theme_key, self.zoom);
         });
+        self.ste_editor.update(cx, |ed, _| {
+            ed.set_appearance(theme, theme_key, self.zoom);
+        });
         self.update_window_title(window);
 
         div()
@@ -2741,10 +3223,22 @@ impl Render for MarkdownViewer {
                         self.render_source_view(theme, cx).into_any_element()
                     } else {
                         self.render_document(theme, window, cx).into_any_element()
+                    })
+                    .when(self.ste_open, |el| {
+                        el.child(self.render_ste_split_pane(theme, window, cx))
                     }),
             )
             .child(self.render_status_bar(theme, cx))
     }
+}
+
+fn default_ste_filename(original_path: Option<&Path>) -> String {
+    let stem = original_path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document");
+    format!("{stem}-STE.md")
 }
 
 fn compute_column_widths(
@@ -2851,5 +3345,18 @@ mod tests {
         assert!((widths.iter().sum::<f32>() - 1000.0).abs() < 0.01);
         assert!(widths[0] < 70.0, "expected compact # column, got {}", widths[0]);
         assert!(widths[1] > widths[2] * 1.5, "expected Finding wider than Area: {widths:?}");
+    }
+
+    #[test]
+    fn builds_default_ste_filename_from_original_path() {
+        assert_eq!(
+            default_ste_filename(Some(Path::new(r"C:\docs\manual.md"))),
+            "manual-STE.md"
+        );
+        assert_eq!(
+            default_ste_filename(Some(Path::new("guide.v2.markdown"))),
+            "guide.v2-STE.md"
+        );
+        assert_eq!(default_ste_filename(None), "document-STE.md");
     }
 }
