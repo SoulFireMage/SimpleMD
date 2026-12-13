@@ -1,0 +1,2855 @@
+use crate::editor::{EditorEvent, FormatAction, SourceEditor, TableAlign};
+use crate::markdown::{
+    Block, Document, ListItemData, RichText, TableAlignment, TableData, parse_markdown,
+};
+use crate::math::LATEX_REFERENCE;
+use crate::theme::{Theme, ThemeMode};
+use crate::welcome::WELCOME_MARKDOWN;
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, ElementId, Entity, ExternalPaths, FocusHandle,
+    Focusable, Font, FontFeatures, FontStyle, FontWeight, InteractiveText, IntoElement, KeyBinding,
+    PathPromptOptions, Render, ScrollHandle, SharedString, StrikethroughStyle, StyledText,
+    Subscription, TextRun, UnderlineStyle, Window, actions, div, img, prelude::*, px,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+actions!(
+    simplemd,
+    [
+        NewFile,
+        OpenFile,
+        SaveFile,
+        SaveFileAs,
+        ReloadFile,
+        ToggleOutline,
+        ToggleSource,
+        ToggleTheme,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        NavigateBack,
+        NavigateForward,
+    ]
+);
+
+pub fn register_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-n", NewFile, None),
+        KeyBinding::new("ctrl-o", OpenFile, None),
+        KeyBinding::new("ctrl-s", SaveFile, None),
+        KeyBinding::new("ctrl-shift-s", SaveFileAs, None),
+        KeyBinding::new("ctrl-r", ReloadFile, None),
+        KeyBinding::new("f5", ReloadFile, None),
+        KeyBinding::new("ctrl-b", ToggleOutline, None),
+        KeyBinding::new("ctrl-shift-b", ToggleOutline, None),
+        KeyBinding::new("ctrl-u", ToggleSource, None),
+        KeyBinding::new("ctrl-t", ToggleTheme, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("alt-left", NavigateBack, None),
+        KeyBinding::new("alt-right", NavigateForward, None),
+    ]);
+}
+
+const UI_FONT: &str = ".SystemUIFont";
+const MONO_FONT: &str = "Consolas";
+
+#[derive(Clone, Debug)]
+enum PendingAction {
+    NewFile,
+    OpenDialog,
+    Reload,
+    LoadPath { path: PathBuf, record_history: bool },
+    NavigateBack,
+    NavigateForward,
+}
+
+pub struct MarkdownViewer {
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    source_scroll_handle: ScrollHandle,
+    outline_scroll_handle: ScrollHandle,
+    latex_ref_scroll_handle: ScrollHandle,
+    editor: Entity<SourceEditor>,
+    _editor_sub: Subscription,
+    current_path: Option<PathBuf>,
+    is_untitled: bool,
+    raw_source: String,
+    last_saved_source: String,
+    is_dirty: bool,
+    document: Document,
+    history_back: Vec<Option<PathBuf>>,
+    history_forward: Vec<Option<PathBuf>>,
+    theme_mode: ThemeMode,
+    show_outline: bool,
+    show_source: bool,
+    show_table_builder: bool,
+    show_latex_ref: bool,
+    table_cols: usize,
+    table_rows: usize,
+    table_align: TableAlign,
+    zoom: f32,
+    status_message: Option<String>,
+    error_message: Option<String>,
+    pending_action: Option<PendingAction>,
+    last_window_title: String,
+}
+
+impl Focusable for MarkdownViewer {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl MarkdownViewer {
+    pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
+        let source_scroll_handle = ScrollHandle::new();
+        let editor_scroll = source_scroll_handle.clone();
+        let editor = cx.new(|cx| SourceEditor::new(editor_scroll, cx));
+        let editor_sub = cx.subscribe(&editor, |this, editor, event, cx| {
+            match event {
+                EditorEvent::Changed => {
+                    let new_text = editor.read(cx).text().to_string();
+                    this.raw_source = new_text;
+                    this.is_dirty = this.raw_source != this.last_saved_source;
+                    this.document = parse_markdown(&this.raw_source);
+                    this.status_message = None;
+                    cx.notify();
+                }
+            }
+        });
+
+        let mut viewer = Self {
+            focus_handle,
+            scroll_handle: ScrollHandle::new(),
+            source_scroll_handle,
+            outline_scroll_handle: ScrollHandle::new(),
+            latex_ref_scroll_handle: ScrollHandle::new(),
+            editor,
+            _editor_sub: editor_sub,
+            current_path: None,
+            is_untitled: false,
+            raw_source: String::new(),
+            last_saved_source: String::new(),
+            is_dirty: false,
+            document: Document::default(),
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
+            theme_mode: ThemeMode::Dark,
+            show_outline: true,
+            show_source: false,
+            show_table_builder: false,
+            show_latex_ref: false,
+            table_cols: 3,
+            table_rows: 3,
+            table_align: TableAlign::Left,
+            zoom: 1.0,
+            status_message: None,
+            error_message: None,
+            pending_action: None,
+            last_window_title: String::new(),
+        };
+
+        if let Some(path) = initial_path {
+            viewer.load_file(path, false, window, cx);
+        } else {
+            viewer.load_welcome(window, cx);
+        }
+
+        viewer
+    }
+
+    fn update_window_title(&mut self, window: &mut Window) {
+        let dot = if self.is_dirty { "• " } else { "" };
+        let title = match &self.current_path {
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("SimpleMD");
+                format!("{dot}{name} — SimpleMD")
+            }
+            None if self.is_untitled => format!("{dot}Untitled.md — SimpleMD"),
+            None => format!("{dot}SimpleMD — Welcome"),
+        };
+        if title != self.last_window_title {
+            window.set_window_title(&title);
+            self.last_window_title = title;
+        }
+    }
+
+    fn sync_editor_content(&mut self, cx: &mut Context<Self>) {
+        let content = self.raw_source.clone();
+        self.editor.update(cx, |ed, cx| {
+            ed.set_text(&content, cx);
+        });
+        let normalized = self.editor.read(cx).text().to_string();
+        self.raw_source = normalized.clone();
+        self.last_saved_source = normalized;
+        self.is_dirty = false;
+    }
+
+    fn load_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.current_path = None;
+        self.is_untitled = false;
+        self.raw_source = WELCOME_MARKDOWN.to_string();
+        self.sync_editor_content(cx);
+        self.document = parse_markdown(&self.raw_source);
+        self.error_message = None;
+        self.status_message = None;
+        self.pending_action = None;
+        self.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.source_scroll_handle
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.update_window_title(window);
+    }
+
+    fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dirty {
+            self.pending_action = Some(PendingAction::NewFile);
+            cx.notify();
+            return;
+        }
+        self.execute_new_document(window, cx);
+    }
+
+    fn execute_new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_path.is_some() {
+            self.history_back.push(self.current_path.clone());
+            self.history_forward.clear();
+        }
+        self.current_path = None;
+        self.is_untitled = true;
+        self.raw_source = "# Untitled\n\n".to_string();
+        self.sync_editor_content(cx);
+        self.editor.update(cx, |ed, cx| {
+            let end = ed.text().len();
+            ed.jump_to_offset(end, cx);
+        });
+        self.document = parse_markdown(&self.raw_source);
+        self.error_message = None;
+        self.status_message = Some("New document".to_string());
+        self.pending_action = None;
+        self.show_source = true;
+        self.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.source_scroll_handle
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.update_window_title(window);
+        window.focus(&self.editor.focus_handle(cx));
+        cx.notify();
+    }
+
+    pub fn load_file(
+        &mut self,
+        path: PathBuf,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = fs::canonicalize(&path).unwrap_or(path);
+        match fs::read_to_string(&resolved) {
+            Ok(content) => {
+                if record_history && self.current_path.as_ref() != Some(&resolved) {
+                    self.history_back.push(self.current_path.clone());
+                    self.history_forward.clear();
+                }
+                self.current_path = Some(resolved);
+                self.is_untitled = false;
+                self.raw_source = content;
+                self.sync_editor_content(cx);
+                self.document = parse_markdown(&self.raw_source);
+                self.error_message = None;
+                self.status_message = None;
+                self.pending_action = None;
+                self.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+                self.source_scroll_handle
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                self.update_window_title(window);
+            }
+            Err(err) => {
+                self.error_message = Some(format!(
+                    "Could not open {}: {err}",
+                    resolved.display()
+                ));
+            }
+        }
+    }
+
+    fn request_load_file(
+        &mut self,
+        path: PathBuf,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_dirty {
+            self.pending_action = Some(PendingAction::LoadPath {
+                path,
+                record_history,
+            });
+            cx.notify();
+            return;
+        }
+        self.load_file(path, record_history, window, cx);
+        cx.notify();
+    }
+
+    fn save_file(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(path) = self.current_path.clone() {
+            self.write_to_path(path, window, cx)
+        } else {
+            self.save_file_as(window, cx);
+            false
+        }
+    }
+
+    fn write_to_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let disk_text = self.editor.read(cx).text_for_save();
+        match fs::write(&path, &disk_text) {
+            Ok(()) => {
+                let resolved = fs::canonicalize(&path).unwrap_or(path);
+                let name = resolved
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                self.current_path = Some(resolved);
+                self.is_untitled = false;
+                self.last_saved_source = self.raw_source.clone();
+                self.is_dirty = false;
+                self.error_message = None;
+                self.status_message = Some(format!("Saved {name}"));
+                self.update_window_title(window);
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(format!("Could not save {}: {err}", path.display()));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn save_file_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let directory = self
+            .current_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let suggested_name = self
+            .current_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("untitled.md")
+            .to_string();
+
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let _ = this.update_in(cx, |viewer, window, cx| {
+                    if viewer.write_to_path(path, window, cx)
+                        && let Some(action) = viewer.pending_action.take()
+                    {
+                        viewer.run_pending_action(action, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dirty {
+            self.pending_action = Some(PendingAction::Reload);
+            cx.notify();
+            return;
+        }
+        self.execute_reload(window, cx);
+    }
+
+    fn execute_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.current_path.clone() {
+            let prev_offset = self.scroll_handle.offset();
+            let prev_src_offset = self.source_scroll_handle.offset();
+            self.load_file(path, false, window, cx);
+            self.scroll_handle.set_offset(prev_offset);
+            self.source_scroll_handle.set_offset(prev_src_offset);
+            if self.error_message.is_none() {
+                self.status_message = Some("Reloaded".to_string());
+            }
+        } else {
+            self.status_message = Some("Nothing on disk to reload".to_string());
+        }
+        cx.notify();
+    }
+
+    fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dirty {
+            self.pending_action = Some(PendingAction::OpenDialog);
+            cx.notify();
+            return;
+        }
+        self.execute_open_file_dialog(window, cx);
+    }
+
+    fn execute_open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open Markdown File".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |viewer, window, cx| {
+                    viewer.load_file(path, true, window, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_back.is_empty() {
+            return;
+        }
+        if self.is_dirty {
+            self.pending_action = Some(PendingAction::NavigateBack);
+            cx.notify();
+            return;
+        }
+        self.execute_navigate_back(window, cx);
+    }
+
+    fn execute_navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.history_back.pop() {
+            self.history_forward.push(self.current_path.clone());
+            match target {
+                Some(path) => self.load_file(path, false, window, cx),
+                None => self.load_welcome(window, cx),
+            }
+            cx.notify();
+        }
+    }
+
+    fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_forward.is_empty() {
+            return;
+        }
+        if self.is_dirty {
+            self.pending_action = Some(PendingAction::NavigateForward);
+            cx.notify();
+            return;
+        }
+        self.execute_navigate_forward(window, cx);
+    }
+
+    fn execute_navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.history_forward.pop() {
+            self.history_back.push(self.current_path.clone());
+            match target {
+                Some(path) => self.load_file(path, false, window, cx),
+                None => self.load_welcome(window, cx),
+            }
+            cx.notify();
+        }
+    }
+
+    fn run_pending_action(
+        &mut self,
+        action: PendingAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_dirty = false;
+        match action {
+            PendingAction::NewFile => self.execute_new_document(window, cx),
+            PendingAction::OpenDialog => self.execute_open_file_dialog(window, cx),
+            PendingAction::Reload => self.execute_reload(window, cx),
+            PendingAction::LoadPath {
+                path,
+                record_history,
+            } => {
+                self.load_file(path, record_history, window, cx);
+                cx.notify();
+            }
+            PendingAction::NavigateBack => self.execute_navigate_back(window, cx),
+            PendingAction::NavigateForward => self.execute_navigate_forward(window, cx),
+        }
+    }
+
+    fn toggle_source_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_source = !self.show_source;
+        if self.show_source {
+            window.focus(&self.editor.focus_handle(cx));
+        } else {
+            self.show_table_builder = false;
+            window.focus(&self.focus_handle);
+        }
+        cx.notify();
+    }
+
+    fn apply_format_action(
+        &mut self,
+        action: FormatAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |ed, cx| {
+            ed.apply_format(action, cx);
+        });
+        window.focus(&self.editor.focus_handle(cx));
+        cx.notify();
+    }
+
+    fn handle_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+
+        if let Some(anchor) = url.strip_prefix('#') {
+            self.scroll_to_slug(anchor, cx);
+            return;
+        }
+
+        if url.starts_with("http://")
+            || url.starts_with("https://")
+            || url.starts_with("mailto:")
+        {
+            cx.open_url(url);
+            self.status_message = Some(format!("Opened {url}"));
+            cx.notify();
+            return;
+        }
+
+        let (file_part, anchor_part) = match url.split_once('#') {
+            Some((f, a)) => (f, Some(a)),
+            None => (url, None),
+        };
+
+        let target_path = if Path::new(file_part).is_absolute() {
+            PathBuf::from(file_part)
+        } else if let Some(base) = self.current_path.as_ref().and_then(|p| p.parent()) {
+            base.join(file_part)
+        } else {
+            PathBuf::from(file_part)
+        };
+
+        if target_path.exists() {
+            if self.is_dirty {
+                self.pending_action = Some(PendingAction::LoadPath {
+                    path: target_path,
+                    record_history: true,
+                });
+                cx.notify();
+                return;
+            }
+            self.load_file(target_path, true, window, cx);
+            if let Some(anchor) = anchor_part {
+                self.scroll_to_slug(anchor, cx);
+            }
+            cx.notify();
+        } else {
+            self.error_message = Some(format!("Linked file not found: {url}"));
+            cx.notify();
+        }
+    }
+
+    fn scroll_to_slug(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let target = slug.to_lowercase();
+        if let Some(entry) = self.document.toc.iter().find(|e| e.slug == target) {
+            self.show_source = false;
+            self.scroll_handle.scroll_to_top_of_item(entry.block_index);
+            cx.notify();
+        }
+    }
+
+    fn scroll_to_toc_entry(
+        &mut self,
+        block_index: usize,
+        source_offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_source {
+            self.editor.update(cx, |ed, cx| {
+                ed.jump_to_offset(source_offset, cx);
+            });
+            window.focus(&self.editor.focus_handle(cx));
+        } else {
+            self.scroll_handle.scroll_to_top_of_item(block_index);
+        }
+        cx.notify();
+    }
+
+    fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status_message = Some(label.to_string());
+        cx.notify();
+    }
+
+    fn adjust_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.zoom = (self.zoom + delta).clamp(0.7, 2.0);
+        self.status_message = Some(format!("Zoom {}%", (self.zoom * 100.0).round() as i32));
+        cx.notify();
+    }
+
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.zoom = 1.0;
+        self.status_message = Some("Zoom 100%".to_string());
+        cx.notify();
+    }
+
+    fn s(&self, base_px: f32) -> gpui::Pixels {
+        px(base_px * self.zoom)
+    }
+
+    fn display_title(&self) -> String {
+        match &self.current_path {
+            Some(path) => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Untitled")
+                .to_string(),
+            None if self.is_untitled => "Untitled.md".to_string(),
+            None => "Welcome Guide".to_string(),
+        }
+    }
+
+    fn render_toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_back = !self.history_back.is_empty();
+        let can_forward = !self.history_forward.is_empty();
+        let zoom_label = format!("{}%", (self.zoom * 100.0).round() as i32);
+        let theme_label = match self.theme_mode {
+            ThemeMode::Dark => "Light",
+            ThemeMode::Light => "Dark",
+        };
+        let save_label = if self.is_dirty { "Save •" } else { "Save" };
+
+        div()
+            .w_full()
+            .h(px(44.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(12.0))
+            .bg(theme.surface)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(self.toolbar_button(
+                        "nav-back",
+                        "←",
+                        false,
+                        can_back,
+                        theme,
+                        cx.listener(|this, _, window, cx| this.navigate_back(window, cx)),
+                    ))
+                    .child(self.toolbar_button(
+                        "nav-forward",
+                        "→",
+                        false,
+                        can_forward,
+                        theme,
+                        cx.listener(|this, _, window, cx| this.navigate_forward(window, cx)),
+                    ))
+                    .child(self.toolbar_button(
+                        "new-btn",
+                        "New",
+                        false,
+                        true,
+                        theme,
+                        cx.listener(|this, _, window, cx| this.new_document(window, cx)),
+                    ))
+                    .child(self.toolbar_button(
+                        "open-btn",
+                        "Open",
+                        false,
+                        true,
+                        theme,
+                        cx.listener(|this, _, window, cx| this.open_file_dialog(window, cx)),
+                    ))
+                    .child(self.toolbar_button(
+                        "save-btn",
+                        save_label,
+                        self.is_dirty,
+                        true,
+                        theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.save_file(window, cx);
+                        }),
+                    ))
+                    .child(self.toolbar_button(
+                        "save-as-btn",
+                        "Save As",
+                        false,
+                        true,
+                        theme,
+                        cx.listener(|this, _, window, cx| this.save_file_as(window, cx)),
+                    ))
+                    .child(self.toolbar_button(
+                        "reload-btn",
+                        "Reload",
+                        false,
+                        self.current_path.is_some(),
+                        theme,
+                        cx.listener(|this, _, window, cx| this.reload(window, cx)),
+                    ))
+                    .child(
+                        div()
+                            .pl(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(self.is_dirty, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.dirty_dot),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.heading)
+                                    .child(self.display_title()),
+                            )
+                            .when_some(self.status_message.clone(), |el, msg| {
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.badge_bg)
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child(msg),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(self.toolbar_button(
+                        "outline-btn",
+                        "Outline",
+                        self.show_outline,
+                        true,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_outline = !this.show_outline;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.toolbar_button(
+                        "source-btn",
+                        if self.show_source { "Preview" } else { "Edit" },
+                        self.show_source,
+                        true,
+                        theme,
+                        cx.listener(|this, _, window, cx| this.toggle_source_mode(window, cx)),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(self.toolbar_button(
+                                "zoom-out",
+                                "−",
+                                false,
+                                true,
+                                theme,
+                                cx.listener(|this, _, _, cx| this.adjust_zoom(-0.1, cx)),
+                            ))
+                            .child(self.toolbar_button(
+                                "zoom-reset",
+                                zoom_label,
+                                false,
+                                true,
+                                theme,
+                                cx.listener(|this, _, _, cx| this.reset_zoom(cx)),
+                            ))
+                            .child(self.toolbar_button(
+                                "zoom-in",
+                                "+",
+                                false,
+                                true,
+                                theme,
+                                cx.listener(|this, _, _, cx| this.adjust_zoom(0.1, cx)),
+                            )),
+                    )
+                    .child(self.toolbar_button(
+                        "theme-btn",
+                        theme_label,
+                        false,
+                        true,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.theme_mode = match this.theme_mode {
+                                ThemeMode::Dark => ThemeMode::Light,
+                                ThemeMode::Light => ThemeMode::Dark,
+                            };
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    fn render_format_bar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_undo = self.editor.read(cx).can_undo();
+        let can_redo = self.editor.read(cx).can_redo();
+
+        let sep = || {
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .mx(px(2.0))
+                .bg(theme.border)
+        };
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(theme.sidebar_bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            // Common formatting
+            .child(self.fmt_button(
+                "fmt-h1",
+                "H1",
+                false,
+                true,
+                FontWeight::BOLD,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::Heading(1), window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-h2",
+                "H2",
+                false,
+                true,
+                FontWeight::BOLD,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::Heading(2), window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-h3",
+                "H3",
+                false,
+                true,
+                FontWeight::SEMIBOLD,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::Heading(3), window, cx);
+                }),
+            ))
+            .child(sep())
+            .child(self.fmt_button(
+                "fmt-bold",
+                "B",
+                false,
+                true,
+                FontWeight::BOLD,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::Bold, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-italic",
+                "I",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Italic,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::Italic, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-strike",
+                "S̶",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::Strikethrough, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-code",
+                "`Code`",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::InlineCode, window, cx);
+                }),
+            ))
+            .child(sep())
+            .child(self.fmt_button(
+                "fmt-link",
+                "Link",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::Link, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-ul",
+                "• List",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::BulletList, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-ol",
+                "1. List",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::OrderedList, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-quote",
+                "Quote",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::BlockQuote, window, cx);
+                }),
+            ))
+            // Auxiliary formatting
+            .child(sep())
+            .child(self.fmt_button(
+                "fmt-task",
+                "☑ Task",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::TaskList, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-codeblock",
+                "{ } Block",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::CodeBlock, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-table",
+                "⊞ Table",
+                self.show_table_builder,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.show_table_builder = !this.show_table_builder;
+                    cx.notify();
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-latex",
+                "∑ LaTeX",
+                self.show_latex_ref,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.show_latex_ref = !this.show_latex_ref;
+                    cx.notify();
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-image",
+                "Image",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::Image, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-callout",
+                "Note",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::Callout, window, cx);
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-hr",
+                "― Rule",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.apply_format_action(FormatAction::HorizontalRule, window, cx);
+                }),
+            ))
+            .child(sep())
+            .child(self.fmt_button(
+                "fmt-undo",
+                "Undo",
+                false,
+                can_undo,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.editor.update(cx, |ed, cx| ed.trigger_undo(cx));
+                    window.focus(&this.editor.focus_handle(cx));
+                }),
+            ))
+            .child(self.fmt_button(
+                "fmt-redo",
+                "Redo",
+                false,
+                can_redo,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.editor.update(cx, |ed, cx| ed.trigger_redo(cx));
+                    window.focus(&this.editor.focus_handle(cx));
+                }),
+            ))
+    }
+
+    fn render_table_builder(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let cols = self.table_cols;
+        let rows = self.table_rows;
+        let align = self.table_align;
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(theme.surface)
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .text_xs()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child("INSERT TABLE:"),
+            )
+            .child(self.fmt_button(
+                "tbl-preset-2x2",
+                "2×2",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(move |this, _, window, cx| {
+                    this.show_table_builder = false;
+                    this.apply_format_action(
+                        FormatAction::Table {
+                            cols: 2,
+                            rows: 2,
+                            align: this.table_align,
+                        },
+                        window,
+                        cx,
+                    );
+                }),
+            ))
+            .child(self.fmt_button(
+                "tbl-preset-3x3",
+                "3×3",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(move |this, _, window, cx| {
+                    this.show_table_builder = false;
+                    this.apply_format_action(
+                        FormatAction::Table {
+                            cols: 3,
+                            rows: 3,
+                            align: this.table_align,
+                        },
+                        window,
+                        cx,
+                    );
+                }),
+            ))
+            .child(self.fmt_button(
+                "tbl-preset-4x3",
+                "4×3",
+                false,
+                true,
+                FontWeight::MEDIUM,
+                FontStyle::Normal,
+                theme,
+                cx.listener(move |this, _, window, cx| {
+                    this.show_table_builder = false;
+                    this.apply_format_action(
+                        FormatAction::Table {
+                            cols: 4,
+                            rows: 3,
+                            align: this.table_align,
+                        },
+                        window,
+                        cx,
+                    );
+                }),
+            ))
+            .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(div().text_color(theme.text_muted).child("Cols"))
+                    .child(self.fmt_button(
+                        "tbl-cols-dec",
+                        "−",
+                        false,
+                        cols > 1,
+                        FontWeight::BOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.table_cols = this.table_cols.saturating_sub(1).max(1);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .text_center()
+                            .text_color(theme.heading)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{cols}")),
+                    )
+                    .child(self.fmt_button(
+                        "tbl-cols-inc",
+                        "+",
+                        false,
+                        cols < 8,
+                        FontWeight::BOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.table_cols = (this.table_cols + 1).min(8);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(div().text_color(theme.text_muted).child("Rows"))
+                    .child(self.fmt_button(
+                        "tbl-rows-dec",
+                        "−",
+                        false,
+                        rows > 1,
+                        FontWeight::BOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.table_rows = this.table_rows.saturating_sub(1).max(1);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .text_center()
+                            .text_color(theme.heading)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{rows}")),
+                    )
+                    .child(self.fmt_button(
+                        "tbl-rows-inc",
+                        "+",
+                        false,
+                        rows < 12,
+                        FontWeight::BOLD,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.table_rows = (this.table_rows + 1).min(12);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(self.fmt_button(
+                        "tbl-align-left",
+                        "Left",
+                        align == TableAlign::Left,
+                        true,
+                        FontWeight::MEDIUM,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.table_align = TableAlign::Left;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.fmt_button(
+                        "tbl-align-center",
+                        "Center",
+                        align == TableAlign::Center,
+                        true,
+                        FontWeight::MEDIUM,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.table_align = TableAlign::Center;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.fmt_button(
+                        "tbl-align-right",
+                        "Right",
+                        align == TableAlign::Right,
+                        true,
+                        FontWeight::MEDIUM,
+                        FontStyle::Normal,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.table_align = TableAlign::Right;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(self.fmt_button(
+                "tbl-insert-custom",
+                format!("Insert {cols}×{rows}"),
+                true,
+                true,
+                FontWeight::SEMIBOLD,
+                FontStyle::Normal,
+                theme,
+                cx.listener(move |this, _, window, cx| {
+                    this.show_table_builder = false;
+                    this.apply_format_action(
+                        FormatAction::Table {
+                            cols: this.table_cols,
+                            rows: this.table_rows,
+                            align: this.table_align,
+                        },
+                        window,
+                        cx,
+                    );
+                }),
+            ))
+            .child(self.fmt_button(
+                "tbl-close",
+                "✕",
+                false,
+                true,
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.show_table_builder = false;
+                    window.focus(&this.editor.focus_handle(cx));
+                    cx.notify();
+                }),
+            ))
+    }
+
+    fn render_latex_ref_panel(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut group_els = Vec::new();
+        let mut btn_idx: usize = 0;
+
+        for group in LATEX_REFERENCE {
+            let is_symbol_grid = group.title.contains("Greek");
+            let mut item_els = Vec::new();
+
+            for item in group.items {
+                let id = btn_idx;
+                btn_idx += 1;
+                let snippet = item.snippet;
+
+                if is_symbol_grid {
+                    item_els.push(
+                        div()
+                            .id(("latex-ref-item", id))
+                            .w(px(116.0))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_format_action(
+                                    FormatAction::InsertLatex(snippet),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.math_text)
+                                    .child(item.preview),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_color(theme.text_muted)
+                                    .child(item.hint),
+                            )
+                            .into_any_element(),
+                    );
+                } else {
+                    item_els.push(
+                        div()
+                            .id(("latex-ref-item", id))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(5.0))
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_format_action(
+                                    FormatAction::InsertLatex(snippet),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(28.0))
+                                            .text_center()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.math_text)
+                                            .child(item.preview),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child(item.label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_color(theme.text_muted)
+                                    .child(item.hint),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+
+            group_els.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child(group.title.to_uppercase()),
+                    )
+                    .child(if is_symbol_grid {
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .children(item_els)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .children(item_els)
+                            .into_any_element()
+                    }),
+            );
+        }
+
+        div()
+            .w(px(270.0))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme.sidebar_bg)
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child("LATEX REFERENCE"),
+                    )
+                    .child(
+                        div()
+                            .id("close-latex-ref")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_latex_ref = false;
+                                window.focus(&this.editor.focus_handle(cx));
+                                cx.notify();
+                            }))
+                            .child("✕"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("latex-ref-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.latex_ref_scroll_handle)
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(theme.math_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .text_xs()
+                            .text_color(theme.text)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child("Use $...$ for inline math and $$...$$ for display equations. Click any item to insert:")
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(self.fmt_button(
+                                        "latex-inline-btn",
+                                        "$ Inline $",
+                                        true,
+                                        true,
+                                        FontWeight::SEMIBOLD,
+                                        FontStyle::Normal,
+                                        theme,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.apply_format_action(
+                                                FormatAction::InlineMath,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(self.fmt_button(
+                                        "latex-block-btn",
+                                        "$$ Block $$",
+                                        true,
+                                        true,
+                                        FontWeight::SEMIBOLD,
+                                        FontStyle::Normal,
+                                        theme,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.apply_format_action(
+                                                FormatAction::DisplayMath,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .children(group_els),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fmt_button(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        active: bool,
+        enabled: bool,
+        weight: FontWeight,
+        style: FontStyle,
+        theme: Theme,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let bg = if active {
+            theme.surface_active
+        } else {
+            theme.surface
+        };
+        let fg = if !enabled {
+            theme.text_muted.opacity(0.4)
+        } else if active {
+            theme.heading
+        } else {
+            theme.text
+        };
+
+        let mut btn = div()
+            .id(id)
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .bg(bg)
+            .border_1()
+            .border_color(if active {
+                theme.accent.opacity(0.65)
+            } else {
+                theme.border_subtle
+            })
+            .text_xs()
+            .font_weight(weight)
+            .text_color(fg);
+
+        if style == FontStyle::Italic {
+            btn = btn.italic();
+        }
+
+        btn.when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .on_click(on_click)
+        })
+        .child(label.into())
+    }
+
+    fn render_unsaved_banner(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w_full()
+            .px(px(14.0))
+            .py(px(8.0))
+            .bg(theme.warning_bg)
+            .border_b_1()
+            .border_color(theme.warning_text.opacity(0.4))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .text_color(theme.warning_text)
+            .child("You have unsaved changes. Save before continuing?")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.toolbar_button(
+                        "unsaved-save",
+                        "Save",
+                        true,
+                        true,
+                        theme,
+                        cx.listener(|this, _, window, cx| {
+                            if this.save_file(window, cx)
+                                && let Some(action) = this.pending_action.take()
+                            {
+                                this.run_pending_action(action, window, cx);
+                            }
+                        }),
+                    ))
+                    .child(self.toolbar_button(
+                        "unsaved-discard",
+                        "Discard",
+                        false,
+                        true,
+                        theme,
+                        cx.listener(|this, _, window, cx| {
+                            if let Some(action) = this.pending_action.take() {
+                                this.run_pending_action(action, window, cx);
+                            }
+                        }),
+                    ))
+                    .child(self.toolbar_button(
+                        "unsaved-cancel",
+                        "Cancel",
+                        false,
+                        true,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.pending_action = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    fn toolbar_button(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        active: bool,
+        enabled: bool,
+        theme: Theme,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let bg = if active {
+            theme.surface_active
+        } else {
+            theme.surface
+        };
+        let fg = if !enabled {
+            theme.text_muted.opacity(0.45)
+        } else if active {
+            theme.heading
+        } else {
+            theme.text
+        };
+
+        div()
+            .id(id)
+            .px(px(9.0))
+            .py(px(4.0))
+            .rounded(px(5.0))
+            .bg(bg)
+            .border_1()
+            .border_color(if active {
+                theme.accent.opacity(0.6)
+            } else {
+                theme.border
+            })
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .on_click(on_click)
+            })
+            .child(label.into())
+    }
+
+    fn render_outline(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut items = Vec::with_capacity(self.document.toc.len());
+        for (idx, entry) in self.document.toc.iter().enumerate() {
+            let indent = px((entry.level.saturating_sub(1) as f32) * 12.0 + 10.0);
+            let block_index = entry.block_index;
+            let source_offset = entry.source_offset;
+            let is_top = entry.level <= 2;
+
+            items.push(
+                div()
+                    .id(("toc-item", idx))
+                    .w_full()
+                    .pl(indent)
+                    .pr(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .text_xs()
+                    .font_weight(if is_top {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_top { theme.text } else { theme.text_muted })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.scroll_to_toc_entry(block_index, source_offset, window, cx);
+                    }))
+                    .child(entry.title.clone()),
+            );
+        }
+
+        div()
+            .w(px(240.0))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme.sidebar_bg)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child("OUTLINE"),
+            )
+            .child(
+                div()
+                    .id("outline-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outline_scroll_handle)
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(items.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(12.0))
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("No headings in this document."),
+                        )
+                    })
+                    .children(items),
+            )
+    }
+
+    fn render_status_bar(&self, theme: Theme, cx: &Context<Self>) -> impl IntoElement {
+        let path_text = match &self.current_path {
+            Some(path) => path.display().to_string(),
+            None if self.is_untitled => "Untitled document — press Ctrl+S to save".to_string(),
+            None => "Built-in welcome document — drop any .md file to open".to_string(),
+        };
+        let stats = &self.document.stats;
+        let stats_text = if self.show_source {
+            let (line, col) = self.editor.read(cx).cursor_line_col();
+            format!(
+                "Ln {line}, Col {col}  ·  {} words  ·  {} lines  ·  {} headings",
+                stats.words, stats.lines, stats.headings
+            )
+        } else {
+            format!(
+                "{} words  ·  {} lines  ·  {} headings  ·  ~{} min read",
+                stats.words, stats.lines, stats.headings, stats.read_minutes
+            )
+        };
+
+        div()
+            .w_full()
+            .h(px(28.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(14.0))
+            .bg(theme.surface)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.text_muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .overflow_hidden()
+                    .when(self.is_dirty, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(theme.warning_bg)
+                                .text_color(theme.warning_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Modified"),
+                        )
+                    })
+                    .child(div().overflow_hidden().child(path_text)),
+            )
+            .child(div().flex_shrink_0().pl(px(12.0)).child(stats_text))
+    }
+
+    fn render_source_view(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .child(self.editor.clone())
+            .when(self.show_latex_ref, |el| {
+                el.child(self.render_latex_ref_panel(theme, cx))
+            })
+    }
+
+    fn render_document(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sidebar_w = if self.show_outline { 240.0 } else { 0.0 };
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let avail_w = (viewport_w - sidebar_w - 72.0).max(320.0);
+        let content_width = avail_w.min(1120.0);
+
+        let mut id_counter: usize = 0;
+        let blocks: Vec<AnyElement> = self
+            .document
+            .blocks
+            .iter()
+            .map(|block| {
+                let rendered =
+                    self.render_block(block, content_width, theme, &mut id_counter, cx);
+                div()
+                    .w(px(content_width))
+                    .flex_shrink_0()
+                    .child(rendered)
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("doc-scroll")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .flex()
+            .flex_col()
+            .items_center()
+            .px(px(36.0))
+            .py(px(28.0))
+            .gap(self.s(14.0))
+            .children(blocks)
+            .child(div().h(px(48.0)).flex_shrink_0())
+    }
+
+    fn render_block(
+        &self,
+        block: &Block,
+        available_width: f32,
+        theme: Theme,
+        id_counter: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let available_width = available_width.max(120.0);
+        match block {
+            Block::Heading { level, text, .. } => {
+                let (font_size, line_height, top_pad, has_border) = match level {
+                    1 => (30.0, 38.0, 8.0, true),
+                    2 => (23.0, 31.0, 14.0, true),
+                    3 => (19.0, 26.0, 10.0, false),
+                    4 => (16.5, 23.0, 8.0, false),
+                    5 => (15.0, 21.0, 6.0, false),
+                    _ => (14.0, 20.0, 6.0, false),
+                };
+
+                let color = if *level == 6 {
+                    theme.text_muted
+                } else {
+                    theme.heading
+                };
+
+                div()
+                    .w(px(available_width))
+                    .pt(self.s(top_pad))
+                    .when(has_border, |el| {
+                        el.pb(self.s(8.0))
+                            .border_b_1()
+                            .border_color(theme.border_subtle)
+                    })
+                    .text_size(self.s(font_size))
+                    .line_height(self.s(line_height))
+                    .child(self.render_rich_text(
+                        text,
+                        color,
+                        FontWeight::BOLD,
+                        theme,
+                        id_counter,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            Block::Paragraph(text) => div()
+                .w(px(available_width))
+                .text_size(self.s(15.5))
+                .line_height(self.s(25.0))
+                .child(self.render_rich_text(
+                    text,
+                    theme.text,
+                    FontWeight::NORMAL,
+                    theme,
+                    id_counter,
+                    cx,
+                ))
+                .into_any_element(),
+            Block::CodeBlock { language, code } => {
+                let copy_id = *id_counter;
+                *id_counter += 1;
+                let code_for_copy = code.clone();
+                let lang_label = if language.is_empty() {
+                    "TEXT".to_string()
+                } else {
+                    language.to_uppercase()
+                };
+
+                div()
+                    .w(px(available_width))
+                    .rounded(px(8.0))
+                    .bg(theme.code_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .bg(theme.surface)
+                            .border_b_1()
+                            .border_color(theme.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_muted)
+                                    .child(lang_label),
+                            )
+                            .child(
+                                div()
+                                    .id(("copy-code", copy_id))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_text(
+                                            code_for_copy.clone(),
+                                            "Copied code block",
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Copy"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px((available_width - 2.0).max(100.0)))
+                            .p(px(14.0))
+                            .font_family(MONO_FONT)
+                            .text_size(self.s(13.5))
+                            .line_height(self.s(20.5))
+                            .text_color(theme.text)
+                            .child(code.clone()),
+                    )
+                    .into_any_element()
+            }
+            Block::MathBlock { raw, formatted } => {
+                let copy_id = *id_counter;
+                *id_counter += 1;
+                let raw_for_copy = raw.clone();
+
+                div()
+                    .w(px(available_width))
+                    .rounded(px(8.0))
+                    .bg(theme.math_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .bg(theme.surface.opacity(0.7))
+                            .border_b_1()
+                            .border_color(theme.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.math_text)
+                                    .child("LATEX"),
+                            )
+                            .child(
+                                div()
+                                    .id(("copy-math", copy_id))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_text(
+                                            raw_for_copy.clone(),
+                                            "Copied LaTeX",
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Copy TeX"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px((available_width - 2.0).max(100.0)))
+                            .px(px(18.0))
+                            .py(px(16.0))
+                            .text_center()
+                            .text_size(self.s(18.0))
+                            .line_height(self.s(28.0))
+                            .italic()
+                            .text_color(theme.heading)
+                            .child(formatted.clone()),
+                    )
+                    .into_any_element()
+            }
+            Block::BlockQuote(blocks) => {
+                let inner_width = (available_width - 34.0).max(120.0);
+                let inner: Vec<AnyElement> = blocks
+                    .iter()
+                    .map(|b| self.render_block(b, inner_width, theme, id_counter, cx))
+                    .collect();
+
+                div()
+                    .w(px(available_width))
+                    .pl(px(16.0))
+                    .pr(px(14.0))
+                    .py(px(10.0))
+                    .bg(theme.quote_bg)
+                    .border_l_4()
+                    .border_color(theme.quote_bar)
+                    .rounded_r(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(self.s(8.0))
+                    .text_color(theme.text_muted)
+                    .children(inner)
+                    .into_any_element()
+            }
+            Block::List {
+                ordered_start,
+                items,
+            } => self.render_list(*ordered_start, items, available_width, theme, id_counter, cx),
+            Block::Table(table) => {
+                self.render_table(table, available_width, theme, id_counter, cx)
+            }
+            Block::Image { url, alt } => self.render_image(url, alt, available_width, theme),
+            Block::Rule => div()
+                .w(px(available_width))
+                .py(self.s(6.0))
+                .child(div().w_full().h(px(1.0)).bg(theme.border))
+                .into_any_element(),
+        }
+    }
+
+    fn render_list(
+        &self,
+        ordered_start: Option<u64>,
+        items: &[ListItemData],
+        available_width: f32,
+        theme: Theme,
+        id_counter: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let item_content_width = (available_width - 36.0).max(120.0);
+        let mut rows = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let marker = if let Some(checked) = item.checked {
+                div()
+                    .w(px(24.0))
+                    .flex_shrink_0()
+                    .pt(self.s(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(15.0))
+                            .h(px(15.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(if checked {
+                                theme.checkbox_done
+                            } else {
+                                theme.border
+                            })
+                            .bg(if checked {
+                                theme.checkbox_done.opacity(0.2)
+                            } else {
+                                theme.surface
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.checkbox_done)
+                            .child(if checked { "✓" } else { "" }),
+                    )
+                    .into_any_element()
+            } else {
+                let marker_text = match ordered_start {
+                    Some(start) => format!("{}.", start + idx as u64),
+                    None => "•".to_string(),
+                };
+                div()
+                    .w(px(24.0))
+                    .flex_shrink_0()
+                    .text_size(self.s(15.5))
+                    .line_height(self.s(25.0))
+                    .text_color(theme.accent)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(marker_text)
+                    .into_any_element()
+            };
+
+            let item_blocks: Vec<AnyElement> = item
+                .blocks
+                .iter()
+                .map(|b| self.render_block(b, item_content_width, theme, id_counter, cx))
+                .collect();
+
+            rows.push(
+                div()
+                    .w(px((available_width - 6.0).max(120.0)))
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .child(marker)
+                    .child(
+                        div()
+                            .w(px(item_content_width))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(self.s(6.0))
+                            .children(item_blocks),
+                    ),
+            );
+        }
+
+        div()
+            .w(px(available_width))
+            .pl(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(self.s(6.0))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_table(
+        &self,
+        table: &TableData,
+        available_width: f32,
+        theme: Theme,
+        id_counter: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let col_count = table
+            .headers
+            .len()
+            .max(table.rows.iter().map(Vec::len).max().unwrap_or(0));
+        if col_count == 0 {
+            return div().into_any_element();
+        }
+
+        let inner_width = (available_width - 2.0).max(120.0);
+        let col_widths = compute_column_widths(table, col_count, inner_width, self.zoom);
+
+        let header_cells: Vec<AnyElement> = (0..col_count)
+            .map(|col_idx| {
+                let cell = table.headers.get(col_idx);
+                let align = table
+                    .alignments
+                    .get(col_idx)
+                    .copied()
+                    .unwrap_or(TableAlignment::None);
+                self.render_table_cell(
+                    cell,
+                    col_widths[col_idx],
+                    align,
+                    true,
+                    col_idx > 0,
+                    theme,
+                    id_counter,
+                    cx,
+                )
+            })
+            .collect();
+
+        let body_rows: Vec<AnyElement> = table
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(row_idx, row)| {
+                let cells: Vec<AnyElement> = (0..col_count)
+                    .map(|col_idx| {
+                        let cell = row.get(col_idx);
+                        let align = table
+                            .alignments
+                            .get(col_idx)
+                            .copied()
+                            .unwrap_or(TableAlignment::None);
+                        self.render_table_cell(
+                            cell,
+                            col_widths[col_idx],
+                            align,
+                            false,
+                            col_idx > 0,
+                            theme,
+                            id_counter,
+                            cx,
+                        )
+                    })
+                    .collect();
+
+                div()
+                    .w(px(inner_width))
+                    .flex()
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .when(row_idx % 2 == 1, |el| el.bg(theme.table_alt_row_bg))
+                    .children(cells)
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .w(px(available_width))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w(px(inner_width))
+                    .flex()
+                    .bg(theme.table_header_bg)
+                    .children(header_cells),
+            )
+            .children(body_rows)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_table_cell(
+        &self,
+        cell: Option<&RichText>,
+        col_width: f32,
+        align: TableAlignment,
+        is_header: bool,
+        has_left_border: bool,
+        theme: Theme,
+        id_counter: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let h_pad = if col_width < 70.0 { 8.0 } else { 12.0 };
+        let mut container = div()
+            .w(px(col_width))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .px(px(h_pad))
+            .py(px(8.0))
+            .text_size(self.s(13.5))
+            .line_height(self.s(20.5));
+
+        if has_left_border {
+            container = container.border_l_1().border_color(theme.border_subtle);
+        }
+
+        container = match align {
+            TableAlignment::Center => container.text_center(),
+            TableAlignment::Right => container.text_right(),
+            TableAlignment::Left | TableAlignment::None => container.text_left(),
+        };
+
+        if let Some(rt) = cell {
+            let color = if is_header { theme.heading } else { theme.text };
+            let weight = if is_header {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            container
+                .child(self.render_rich_text(rt, color, weight, theme, id_counter, cx))
+                .into_any_element()
+        } else {
+            container.into_any_element()
+        }
+    }
+
+    fn render_image(&self, url: &str, alt: &str, available_width: f32, theme: Theme) -> AnyElement {
+        let local_path = if url.starts_with("http://") || url.starts_with("https://") {
+            None
+        } else {
+            let candidate = if Path::new(url).is_absolute() {
+                PathBuf::from(url)
+            } else if let Some(base) = self.current_path.as_ref().and_then(|p| p.parent()) {
+                base.join(url)
+            } else {
+                PathBuf::from(url)
+            };
+            candidate.exists().then_some(candidate)
+        };
+
+        let caption = if alt.is_empty() {
+            url.to_string()
+        } else {
+            alt.to_string()
+        };
+
+        if let Some(path) = local_path {
+            div()
+                .w(px(available_width))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    img(path)
+                        .max_w_full()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border_subtle),
+                )
+                .when(!alt.is_empty(), |el| {
+                    el.child(div().text_xs().text_color(theme.text_muted).child(caption))
+                })
+                .into_any_element()
+        } else {
+            div()
+                .w(px(available_width))
+                .p(px(12.0))
+                .rounded(px(6.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.text_muted)
+                .child(format!("Image: {caption} ({url})"))
+                .into_any_element()
+        }
+    }
+
+    fn render_rich_text(
+        &self,
+        rt: &RichText,
+        base_color: gpui::Hsla,
+        base_weight: FontWeight,
+        theme: Theme,
+        id_counter: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if rt.text.is_empty() {
+            return div().into_any_element();
+        }
+
+        let runs = build_text_runs(rt, base_color, base_weight, theme);
+        let styled = StyledText::new(rt.text.clone()).with_runs(runs);
+
+        if rt.links.is_empty() {
+            styled.into_any_element()
+        } else {
+            let id = *id_counter;
+            *id_counter += 1;
+            let ranges: Vec<_> = rt.links.iter().map(|l| l.range.clone()).collect();
+            let urls: Vec<String> = rt.links.iter().map(|l| l.url.clone()).collect();
+
+            let entity = cx.entity().clone();
+            InteractiveText::new(ElementId::NamedInteger("md-text".into(), id as u64), styled)
+                .on_click(ranges, move |clicked_idx, window, cx| {
+                    if let Some(url) = urls.get(clicked_idx).cloned() {
+                        entity.update(cx, |this, cx| {
+                            this.handle_link(&url, window, cx);
+                        });
+                    }
+                })
+                .into_any_element()
+        }
+    }
+}
+
+fn build_text_runs(
+    rt: &RichText,
+    base_color: gpui::Hsla,
+    base_weight: FontWeight,
+    theme: Theme,
+) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    let mut cursor = 0usize;
+
+    let make_font = |family: &'static str, weight: FontWeight, style: FontStyle| Font {
+        family: family.into(),
+        features: FontFeatures::default(),
+        fallbacks: None,
+        weight,
+        style,
+    };
+
+    for span in &rt.spans {
+        if span.range.start > cursor {
+            runs.push(TextRun {
+                len: span.range.start - cursor,
+                font: make_font(UI_FONT, base_weight, FontStyle::Normal),
+                color: base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+
+        let len = span.range.end.saturating_sub(span.range.start);
+        if len == 0 {
+            continue;
+        }
+
+        let s = &span.style;
+        let weight = if s.bold {
+            FontWeight::BOLD
+        } else {
+            base_weight
+        };
+        let font_style = if s.italic || s.math {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        };
+        let family = if s.code { MONO_FONT } else { UI_FONT };
+        let color = if s.link_index.is_some() {
+            theme.link
+        } else if s.code {
+            theme.inline_code_text
+        } else if s.math {
+            theme.math_text
+        } else {
+            base_color
+        };
+        let background_color = if s.code {
+            Some(theme.inline_code_bg)
+        } else if s.math {
+            Some(theme.math_bg)
+        } else {
+            None
+        };
+        let underline = s.link_index.map(|_| UnderlineStyle {
+            color: Some(theme.link.opacity(0.75)),
+            thickness: px(1.0),
+            wavy: false,
+        });
+        let strikethrough = s.strikethrough.then(|| StrikethroughStyle {
+            color: Some(color.opacity(0.8)),
+            thickness: px(1.0),
+        });
+
+        runs.push(TextRun {
+            len,
+            font: make_font(family, weight, font_style),
+            color,
+            background_color,
+            underline,
+            strikethrough,
+        });
+        cursor = span.range.end;
+    }
+
+    if cursor < rt.text.len() {
+        runs.push(TextRun {
+            len: rt.text.len() - cursor,
+            font: make_font(UI_FONT, base_weight, FontStyle::Normal),
+            color: base_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+
+    runs
+}
+
+impl Render for MarkdownViewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_mode(self.theme_mode);
+        let theme_key = match self.theme_mode {
+            ThemeMode::Dark => 0,
+            ThemeMode::Light => 1,
+        };
+        self.editor.update(cx, |ed, _| {
+            ed.set_appearance(theme, theme_key, self.zoom);
+        });
+        self.update_window_title(window);
+
+        div()
+            .id("simplemd-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.bg)
+            .text_color(theme.text)
+            .font_family(UI_FONT)
+            .on_action(cx.listener(|this, _: &NewFile, window, cx| {
+                this.new_document(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenFile, window, cx| {
+                this.open_file_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
+                this.save_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveFileAs, window, cx| {
+                this.save_file_as(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReloadFile, window, cx| {
+                this.reload(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleOutline, _, cx| {
+                this.show_outline = !this.show_outline;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSource, window, cx| {
+                this.toggle_source_mode(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
+                this.theme_mode = match this.theme_mode {
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::Dark,
+                };
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.adjust_zoom(0.1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.adjust_zoom(-0.1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.reset_zoom(cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
+                this.navigate_back(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateForward, window, cx| {
+                this.navigate_forward(window, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(first) = paths.paths().first() {
+                    this.request_load_file(first.clone(), true, window, cx);
+                }
+            }))
+            .child(self.render_toolbar(theme, cx))
+            .when(self.show_source, |el| {
+                el.child(self.render_format_bar(theme, cx))
+            })
+            .when(self.show_source && self.show_table_builder, |el| {
+                el.child(self.render_table_builder(theme, cx))
+            })
+            .when(self.pending_action.is_some(), |el| {
+                el.child(self.render_unsaved_banner(theme, cx))
+            })
+            .when_some(self.error_message.clone(), |el, err| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .bg(theme.error_bg)
+                        .border_b_1()
+                        .border_color(theme.error_text.opacity(0.4))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(theme.error_text)
+                        .child(err)
+                        .child(
+                            div()
+                                .id("dismiss-error")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.error_message = None;
+                                    cx.notify();
+                                }))
+                                .child("✕"),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .when(self.show_outline, |el| {
+                        el.child(self.render_outline(theme, cx))
+                    })
+                    .child(if self.show_source {
+                        self.render_source_view(theme, cx).into_any_element()
+                    } else {
+                        self.render_document(theme, window, cx).into_any_element()
+                    }),
+            )
+            .child(self.render_status_bar(theme, cx))
+    }
+}
+
+fn compute_column_widths(
+    table: &TableData,
+    col_count: usize,
+    total_width: f32,
+    zoom: f32,
+) -> Vec<f32> {
+    if col_count == 0 {
+        return Vec::new();
+    }
+    if col_count == 1 {
+        return vec![total_width];
+    }
+
+    let mut min_widths = Vec::with_capacity(col_count);
+    let mut weights = Vec::with_capacity(col_count);
+
+    for col in 0..col_count {
+        let header_len = table
+            .headers
+            .get(col)
+            .map(|h| h.text.chars().count())
+            .unwrap_or(0);
+        let mut lengths: Vec<usize> = table
+            .rows
+            .iter()
+            .map(|r| r.get(col).map(|c| c.text.chars().count()).unwrap_or(0))
+            .collect();
+        lengths.push(header_len);
+        lengths.sort_unstable();
+
+        let max_len = *lengths.last().unwrap_or(&0);
+        let p80_idx = ((lengths.len().saturating_sub(1)) * 4) / 5;
+        let p80_len = lengths.get(p80_idx).copied().unwrap_or(max_len);
+
+        let is_compact = max_len <= 6;
+        let min_w = if is_compact {
+            ((max_len.max(1) as f32) * 9.5 * zoom + 26.0).clamp(44.0 * zoom, 84.0 * zoom)
+        } else {
+            ((header_len.min(14) as f32) * 8.5 * zoom + 28.0).clamp(76.0 * zoom, 150.0 * zoom)
+        };
+        let weight = if is_compact {
+            0.0
+        } else {
+            (p80_len.max(header_len).clamp(6, 140) as f32).powf(0.75)
+        };
+
+        min_widths.push(min_w);
+        weights.push(weight);
+    }
+
+    let min_sum: f32 = min_widths.iter().sum();
+    let mut widths = if min_sum >= total_width {
+        let scale = total_width / min_sum;
+        min_widths.into_iter().map(|w| w * scale).collect::<Vec<_>>()
+    } else {
+        let extra = total_width - min_sum;
+        let weight_sum: f32 = weights.iter().sum();
+        if weight_sum > 0.0 {
+            min_widths
+                .into_iter()
+                .zip(weights)
+                .map(|(min_w, w)| min_w + extra * (w / weight_sum))
+                .collect()
+        } else {
+            let share = extra / col_count as f32;
+            min_widths.into_iter().map(|min_w| min_w + share).collect()
+        }
+    };
+
+    // Floor intermediate columns to integer pixels and assign remainder to the last column
+    // so total width matches `total_width` cleanly with no subpixel drift.
+    let mut running = 0.0;
+    for w in widths.iter_mut().take(col_count - 1) {
+        *w = w.floor();
+        running += *w;
+    }
+    if let Some(last) = widths.last_mut() {
+        *last = (total_width - running).max(1.0);
+    }
+    widths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse_markdown;
+
+    #[test]
+    fn proportional_table_widths_keep_index_column_compact() {
+        let md = "\
+| # | Finding | Area | Where |
+| --- | --- | --- | --- |
+| 1 | Running `NightlyDepreciationRun` would wipe the imputed capital sum and drop four columns | Depreciation | `NightlyDepreciationRun` |
+| 2 | Maintenance contract revenue has been counted twice since 12 Nov, in both `ContractProfit` and `Jobs` | Maintenance | `ContractProfit` |
+";
+        let doc = parse_markdown(md);
+        let Block::Table(table) = &doc.blocks[0] else {
+            panic!("expected table");
+        };
+        let widths = compute_column_widths(table, 4, 1000.0, 1.0);
+        assert_eq!(widths.len(), 4);
+        assert!((widths.iter().sum::<f32>() - 1000.0).abs() < 0.01);
+        assert!(widths[0] < 70.0, "expected compact # column, got {}", widths[0]);
+        assert!(widths[1] > widths[2] * 1.5, "expected Finding wider than Area: {widths:?}");
+    }
+}

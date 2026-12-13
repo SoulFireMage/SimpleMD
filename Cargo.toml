@@ -1,0 +1,9 @@
+[package]
+name = "simplemd"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, GPU-accelerated Markdown viewer built with Zed's GPUI"
+
+[dependencies]
+gpui = "0.2.2"
+pulldown-cmark = { version = "0.13", default-features = false }
